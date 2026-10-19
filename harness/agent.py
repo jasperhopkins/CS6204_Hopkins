@@ -1,0 +1,147 @@
+"""Minimal ReAct-style tool-calling loop with hook points for detection and repair.
+
+One *step* = one LLM call plus execution of the tool calls it emitted. Hooks:
+- ``before_llm(state)``: runs before every LLM call (push / periodic triggers fire here)
+- ``before_tool(state, call, spec) -> bool``: runs before every tool call; returning
+  False blocks the call (checkpoint triggers and Validate-at-commit fire here)
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from envs.base import Environment
+from harness.context import Context, Message, ToolCall
+from harness.ledger import READ_ONLY
+from harness.llm import CallRecord, LLMClient, Usage, with_citation_field
+from harness.proxy import ResourceProxy
+from harness.versioning import ResourceVersion
+
+
+@dataclass
+class EpisodeState:
+    env: Environment
+    proxy: ResourceProxy
+    ctx: Context
+    system: str
+    system_read_set: list[ResourceVersion]
+    tool_schemas: list[dict[str, Any]] = field(default_factory=list)  # cached like an MCP tools/list
+    branch: str = "main"
+    step: int = 0
+    llm_calls: list[CallRecord] = field(default_factory=list)
+    done: bool = False
+    escalated: bool = False
+    final_answer: str | None = None
+    peak_tokens: int = 0
+    events: list[dict[str, Any]] = field(default_factory=list)  # detection / repair log
+
+    def all_read_sets(self) -> list[ResourceVersion]:
+        out = list(self.system_read_set)
+        for m in self.ctx.observations():
+            if not m.meta.get("superseded"):
+                out.extend(m.read_set)
+        return out
+
+    def log(self, kind: str, **kw: Any) -> None:
+        self.events.append({"kind": kind, "step": self.step, "branch": self.branch, **kw})
+
+
+class Hooks(Protocol):
+    def before_llm(self, state: EpisodeState) -> None: ...
+
+    def before_tool(self, state: EpisodeState, call: ToolCall, irreversible: bool) -> bool: ...
+
+    def on_finish(self, state: EpisodeState) -> bool:
+        """Return False to reject the model's final answer and keep going."""
+        ...
+
+
+class NoHooks:
+    def before_llm(self, state: EpisodeState) -> None:
+        pass
+
+    def before_tool(self, state: EpisodeState, call: ToolCall, irreversible: bool) -> bool:
+        return True
+
+    def on_finish(self, state: EpisodeState) -> bool:
+        return True
+
+
+class Agent:
+    def __init__(self, llm: LLMClient, max_steps: int = 30, seed: int = 0) -> None:
+        self.llm, self.max_steps, self.seed = llm, max_steps, seed
+        self._call_ids = 0
+
+    @staticmethod
+    def start(env: Environment, instruction: str, branch: str = "main") -> EpisodeState:
+        proxy = ResourceProxy(env)
+        system, reads = env.system_prompt()
+        state = EpisodeState(env, proxy, Context(), system, proxy.stamp(reads, 0),
+                             tool_schemas=with_citation_field([t.to_schema() for t in env.tools()]), branch=branch)
+        state.ctx.add(Message("user", instruction, step=0))
+        return state
+
+    def step(self, state: EpisodeState, hooks: Hooks | None = None) -> None:
+        hooks = hooks or NoHooks()
+        hooks.before_llm(state)
+        if state.done:
+            return
+        resp = self.llm.complete(state.system, state.ctx.messages, state.tool_schemas, seed=self.seed)
+        self._call_ids += 1
+        state.llm_calls.append(CallRecord(self._call_ids, state.branch, state.step, resp.usage))
+        state.step += 1
+        state.env.step = state.step
+        state.ctx.add(Message("assistant", resp.text, list(resp.tool_calls), step=state.step,
+                              meta={"llm_call": self._call_ids}))
+        if not resp.tool_calls:
+            if hooks.on_finish(state):
+                state.done, state.final_answer = True, state.final_answer or resp.text
+            return
+        assistant_msg = state.ctx.messages[-1]
+        for n, call in enumerate(resp.tool_calls):
+            spec = state.env.tool(call.name)
+            irreversible = spec is not None and spec.reversibility != READ_ONLY
+            if not hooks.before_tool(state, call, irreversible):
+                # A repair ran. This call and the rest of the turn were decided on stale
+                # context, so all of them are withheld (Layer A: Avoid).
+                if not state.done:
+                    self._withhold(state, assistant_msg, resp.tool_calls[n:])
+                break
+            obs_id, out, versions = state.proxy.call(call.name, call.args)
+            content = json.dumps({"error": out.error} if out.error else out.content, default=str)
+            state.ctx.add(Message("tool", content, tool_call_id=call.id, obs_id=obs_id, read_set=versions,
+                                  step=state.step, meta={"effect": out.effect.effect_id if out.effect else None}))
+        state.peak_tokens = max(state.peak_tokens, state.ctx.tokens())
+
+    @staticmethod
+    def _withhold(state: EpisodeState, assistant_msg: Message, calls: list[ToolCall]) -> None:
+        """Insert withheld results right after the turn's existing results (before any repair notices).
+        If the repair removed the turn itself (Rewind, Selective recompute), there is nothing to close."""
+        msgs = state.ctx.messages
+        a = next((i for i, m in enumerate(msgs) if m is assistant_msg), None)
+        if a is None:
+            return
+        ids = {c.id for c in assistant_msg.tool_calls}
+        pos = a + 1
+        while pos < len(msgs) and msgs[pos].role == "tool" and msgs[pos].tool_call_id in ids:
+            pos += 1
+        err = json.dumps({"error": "call withheld by runtime: context was stale"})
+        for k, c in enumerate(calls):
+            msgs.insert(pos + k, Message("tool", err, tool_call_id=c.id, obs_id=state.proxy.new_obs_id(),
+                                         step=state.step, meta={"withheld": True}))
+
+    def run(self, state: EpisodeState, hooks: Hooks | None = None, max_steps: int | None = None) -> EpisodeState:
+        limit = max_steps if max_steps is not None else self.max_steps
+        while not state.done and state.step < limit:
+            self.step(state, hooks)
+        return state
+
+
+def total_usage(calls: list[CallRecord], discarded: bool | None = None) -> Usage:
+    u = Usage()
+    for c in calls:
+        if discarded is None or c.discarded == discarded:
+            u = u + c.usage
+    return u

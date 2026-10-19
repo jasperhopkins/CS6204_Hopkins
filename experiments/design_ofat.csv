@@ -1,0 +1,9 @@
+config_id,varied,C1_locality,C2_relevance,C3_timing,C4_reversibility,C6_trigger,C7_precision,C8_dep_source,C9_compaction,C10_frequency
+ofat00,C7_precision,field,plan_invalidating,pending,compensable,checkpoint_tool,resource,tool,none,single
+ofat01,C7_precision,field,plan_invalidating,pending,compensable,checkpoint_tool,field,tool,none,single
+ofat02,C7_precision,field,plan_invalidating,pending,compensable,checkpoint_tool,predicate,tool,none,single
+ofat03,C8_dep_source,field,plan_invalidating,pending,compensable,checkpoint_tool,field,conservative,none,single
+ofat04,C8_dep_source,field,plan_invalidating,pending,compensable,checkpoint_tool,field,tool,none,single
+ofat05,C8_dep_source,field,plan_invalidating,pending,compensable,checkpoint_tool,field,model,none,single
+ofat06,C10_frequency,field,plan_invalidating,pending,compensable,checkpoint_tool,field,tool,none,single
+ofat07,C10_frequency,field,plan_invalidating,pending,compensable,checkpoint_tool,field,tool,none,poisson_p90

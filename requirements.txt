@@ -1,0 +1,5 @@
+# Core (offline harness, design, analysis)
+numpy>=2.0
+# Optional, only for real model runs (gated behind AGOS_ALLOW_SPEND / AGOS_ALLOW_LOCAL)
+# anthropic
+# openai
