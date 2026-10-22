@@ -26,6 +26,8 @@ class ToolCall:
     name: str
     args: dict[str, Any]
     cited_obs: list[str] = field(default_factory=list)  # model-declared dependencies (C8)
+    cited_present: bool = False  # whether the model filled the relied_on field at all
+    error: str | None = None  # set when the model emitted an unparseable or invalid call
 
 
 @dataclass

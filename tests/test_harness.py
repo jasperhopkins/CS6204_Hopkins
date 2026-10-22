@@ -46,6 +46,46 @@ class DetectionPrecision(unittest.TestCase):
         self.assertFalse(proxy.check(versions, "resource"))
 
 
+class NoFalseStaleness(unittest.TestCase):
+    def test_toy_reads_are_clean_immediately(self):
+        env = ToyAirlineEnv()
+        proxy = ResourceProxy(env)
+        for name, args in [("get_user", {"user_id": "u1"}), ("get_reservation", {"reservation_id": "R1"}),
+                           ("search_flights", {"origin": "JFK", "dest": "LAX", "date": "2026-05-10"}),
+                           ("get_flight_status", {"flight_id": "F300"}), ("lookup_kb", {"topic": "delay_compensation"})]:
+            _, _, versions = proxy.call(name, args)
+            for precision in ("resource", "field"):
+                self.assertFalse(proxy.check(versions, precision), (name, precision))
+
+    def test_repeated_identical_staleness_stops_repairing(self):
+        from harness.actions import Coordinator
+
+        agent, rec = _record()
+        state = __import__("copy").deepcopy(rec.checkpoints[2])
+        flight_price("F100", 450).apply(state.env)
+        co = Coordinator.for_action(agent, DetectionConfig(precision="field"), "R0")
+        co.repair = type("Noop", (), {"code": "X", "apply": lambda self, *a: None})()  # never clears staleness
+        fired = [co._detect_and_repair(state) for _ in range(5)]
+        self.assertEqual(fired[:2], [True, True])
+        self.assertFalse(any(fired[2:]))
+        self.assertTrue(any(e["kind"] == "repair_loop" for e in state.events))
+
+
+class RewindKeepsOpening(unittest.TestCase):
+    def test_global_staleness_rewind_keeps_greeting_and_user_request(self):
+        import copy as _copy
+
+        from harness.actions import Rewind
+        from harness.context import Message
+        from harness.proxy import StaleReport
+
+        agent, rec = _record()
+        st = _copy.deepcopy(rec.checkpoints[3])
+        st.ctx.messages.insert(0, Message("assistant", "Hi! How can I help you today?"))
+        Rewind().apply(None, st, StaleReport(stale={"policy:main": {"*"}}))
+        self.assertEqual([m.role for m in st.ctx.messages], ["assistant", "user"])
+
+
 class Labels(unittest.TestCase):
     def test_every_toy_operator_gets_a_label(self):
         for tid, ops in OPERATORS.items():

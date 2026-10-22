@@ -104,8 +104,13 @@ class ResourceProxy:
                 report.peeks += 1
             cur = seen[v.key]
             ack = self.acknowledged.get(v.key)
-            ref = ack if ack is not None and ack.logical_time >= v.logical_time else v
-            changed = self._compare(ref, cur, precision, only_paths=set(v.field_hashes))
+            if ack is not None and ack.logical_time >= v.logical_time:
+                # The agent itself wrote this resource after reading it, so its own write is the
+                # reference, compared over the write's paths (the read's paths may no longer exist,
+                # e.g. a 9-line file the agent replaced with 1 line).
+                changed = self._compare(ack, cur, precision, only_paths=set(ack.field_hashes))
+            else:
+                changed = self._compare(v, cur, precision, only_paths=set(v.field_hashes))
             if changed and precision == "predicate":
                 if predicate is None:
                     raise ValueError("precision='predicate' needs a task predicate")

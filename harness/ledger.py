@@ -30,6 +30,7 @@ class Effect:
     branch: str = "main"
     compensated: bool = False
     compensation_failed: bool = False
+    writes: list[str] = field(default_factory=list)  # resource keys the effect changed
 
 
 @dataclass

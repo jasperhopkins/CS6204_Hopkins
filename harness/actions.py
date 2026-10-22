@@ -155,6 +155,8 @@ def compensate_messages(state: EpisodeState, removed: list[Message]) -> int:
 
 
 def _effect_keys(e) -> list[str]:
+    if e.writes:
+        return list(e.writes)
     keys = [f"db:users/{e.args.get('user_id')}"] if "user_id" in e.args else []
     if "flight_id" in e.args:
         keys.append(f"db:flights/{e.args['flight_id']}")
@@ -278,10 +280,13 @@ class Rewind(Repair):
     def apply(self, co, state, report):
         sys_stale = refresh_system(state, report.keys)
         idxs = stale_obs_indices(state, report.keys)
+        # Never cut into the opening: keep everything up to and including the user's first
+        # message (τ² opens with the agent's greeting, so that is message 1, not 0).
+        opening = next((i + 1 for i, m in enumerate(state.ctx.messages) if m.role == "user"), 1)
         if sys_stale or not idxs:
-            cut = 1  # keep only the user instruction
+            cut = opening
         else:
-            cut = state.ctx.assistant_index_for_obs(min(idxs))
+            cut = max(opening, state.ctx.assistant_index_for_obs(min(idxs)))
         removed = state.ctx.truncate(cut)
         n = compensate_messages(state, removed)
         discard_calls(state, removed)
@@ -379,6 +384,8 @@ class Coordinator:
     repair_after_fork: Repair | None = None
     detections: int = 0
     repairs: int = 0
+    _last_stale: tuple | None = None
+    _repeats: int = 0
     log: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
@@ -395,6 +402,16 @@ class Coordinator:
         report = state.proxy.check(state.all_read_sets(), self.cfg.precision, self.cfg.predicate, only_keys)
         state.log("check", peeks=report.peeks, stale=sorted(report.keys))
         if not report:
+            self._last_stale, self._repeats = None, 0
+            return False
+        # Safety net: a repair should clear what it detected. Seeing the identical stale set again and
+        # again means the comparison itself is wrong (a harness bug), so stop repairing rather than
+        # withholding every call until the step limit. Logged so the report can flag it.
+        sig = tuple(sorted((k, tuple(sorted(v))) for k, v in report.stale.items()))
+        self._repeats = self._repeats + 1 if sig == self._last_stale else 0
+        self._last_stale = sig
+        if self._repeats >= 2:
+            state.log("repair_loop", stale=sorted(report.keys))
             return False
         self.detections += 1
         self.repairs += 1

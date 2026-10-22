@@ -1,0 +1,237 @@
+"""Offline tests for the local-pilot pieces: client parsing/retries, τ² adapter, coding env.
+
+τ² tests run only in the harness venv (.venv), where tau2 is installed.
+Run: .venv/bin/python -m unittest discover tests
+"""
+
+import copy
+import os
+import pickle
+import socket
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+from envs import coding_env
+from harness.llm import OpenAICompatClient, ServerUnavailable, parse_openai_response
+from harness.proxy import ResourceProxy
+
+REPO = Path(__file__).resolve().parent.parent
+os.environ.setdefault("AGOS_ALLOW_LOCAL", "1")
+
+try:
+    from envs import tau2_adapter as t2
+    HAVE_TAU2 = t2.HAVE_TAU2
+except ImportError:
+    HAVE_TAU2 = False
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _resp(args_raw, name="get_user"):
+    return {"choices": [{"message": {"content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": name, "arguments": args_raw}}]}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60}}}
+
+
+SCHEMAS = {"get_user": {"type": "object", "properties": {"user_id": {"type": "string"}}, "required": ["user_id"]}}
+
+
+class Parsing(unittest.TestCase):
+    def test_valid_call_with_citations(self):
+        r = parse_openai_response(_resp('{"user_id": "u1", "relied_on": ["obs2"]}'), SCHEMAS, "m")
+        c = r.tool_calls[0]
+        self.assertIsNone(c.error)
+        self.assertEqual(c.args, {"user_id": "u1"})
+        self.assertEqual(c.cited_obs, ["obs2"])
+        self.assertTrue(c.cited_present)
+        self.assertEqual((r.usage.input_tokens, r.usage.cached_input_tokens), (40, 60))
+
+    def test_malformed_json_is_flagged_not_raised(self):
+        self.assertIn("JSON", parse_openai_response(_resp('{"user_id": "u1"'), SCHEMAS, "m").tool_calls[0].error)
+
+    def test_missing_argument_and_unknown_tool(self):
+        self.assertIn("missing", parse_openai_response(_resp("{}"), SCHEMAS, "m").tool_calls[0].error)
+        self.assertEqual(parse_openai_response(_resp("{}", "nope"), SCHEMAS, "m").tool_calls[0].error, "unknown tool")
+
+    def test_thinking_text_is_stripped(self):
+        data = {"choices": [{"message": {"content": "<think>hmm</think>Hello"}}], "usage": {}}
+        self.assertEqual(parse_openai_response(data, {}, "m").text, "Hello")
+
+
+class ClientRetries(unittest.TestCase):
+    def test_unreachable_server_raises_server_unavailable(self):
+        c = OpenAICompatClient("agent", f"http://127.0.0.1:{_free_port()}/v1", retries=1, backoff=0.01, timeout=2)
+        with self.assertRaises(ServerUnavailable):
+            c.complete("s", [], [], seed=0)
+
+    def test_dead_server_fails_fast_instead_of_retrying(self):
+        c = OpenAICompatClient("agent", f"http://127.0.0.1:{_free_port()}/v1", retries=8, backoff=5.0, timeout=2,
+                               alive=lambda: False)
+        t = time.time()
+        with self.assertRaises(ServerUnavailable):
+            c.complete("s", [], [], seed=0)
+        self.assertLess(time.time() - t, 3)
+
+    def test_retries_through_injected_failures(self):
+        port = _free_port()
+        env = {**os.environ, "FAKE_FAIL_RATE": "0.5"}
+        proc = subprocess.Popen([sys.executable, "-m", "serving.fake_server", "--port", str(port)], cwd=REPO, env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            c = OpenAICompatClient("agent", f"http://127.0.0.1:{port}/v1", retries=10, backoff=0.01)
+            for i in range(10):
+                c.complete("s", [], [], seed=i)
+            self.assertGreater(c.stats["retries"], 0)
+        finally:
+            proc.terminate()
+            proc.wait()
+
+
+class ProgressTracking(unittest.TestCase):
+    def test_stalled_only_with_requests_in_flight(self):
+        from harness.llm import Progress
+
+        p = Progress()
+        self.assertFalse(p.stalled(0))
+        p.start()
+        p.last_event -= 100
+        self.assertTrue(p.stalled(50))
+        p.done()
+        self.assertFalse(p.stalled(0))
+
+
+class Coding(unittest.TestCase):
+    def test_tasks_start_failing_and_rename_is_visible_at_field_precision(self):
+        task = coding_env.TASKS["C1_scores"]
+        env = coding_env.CodingEnv(task)
+        self.assertFalse(env.state_digest())
+        proxy = ResourceProxy(env)
+        _, _, versions = proxy.call("read_file", {"path": "pkg/util.py"})
+        coding_env.util_reformatted(task).apply(env)
+        self.assertTrue(proxy.check(versions, "resource"))
+
+    def test_own_rewrite_of_a_read_file_is_not_stale(self):
+        """Regression: read a multi-line file, then overwrite it with one line yourself."""
+        env = coding_env.CodingEnv(coding_env.TASKS["C1_scores"])
+        proxy = ResourceProxy(env)
+        _, _, versions = proxy.call("read_file", {"path": "pkg/util.py"})
+        env.step = 1
+        proxy.call("write_file", {"path": "pkg/util.py", "content": "x"})
+        for precision in ("resource", "field"):
+            self.assertFalse(proxy.check(versions, precision), precision)
+        env.files["pkg/util.py"] = "y"  # an external change after the agent's write is still caught
+        self.assertTrue(proxy.check(versions, "field"))
+
+    def test_compensation_restores_file(self):
+        env = coding_env.CodingEnv(coding_env.TASKS["C2_tags"])
+        before = dict(env.files)
+        out = env.call("write_file", {"path": "pkg/tags.py", "content": "x = 1\n"})
+        env.compensate(out.effect)
+        self.assertEqual(env.files, before)
+
+
+@unittest.skipUnless(HAVE_TAU2, "tau2 not installed in this interpreter")
+class Tau2Adapter(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tasks = [t for t in t2.get_tasks("base") if t2.write_tools(t)]
+
+    def test_gold_replay_matches_unmutated_digest_and_is_deterministic(self):
+        task = self.tasks[0]
+        self.assertEqual(t2.unmutated_digest(task), t2.unmutated_digest(task))
+
+    def test_snapshot_pickle_and_lazy_materialisation(self):
+        task = self.tasks[0]
+        env = t2.Tau2Env(task)
+        t2.run_gold(env)
+        digest = env.state_digest()
+        self.assertEqual(copy.deepcopy(env).state_digest(), digest)
+        self.assertEqual(pickle.loads(pickle.dumps(env)).state_digest(), digest)
+        self.assertNotEqual(t2.Tau2Env(task).state_digest(), digest)
+
+    def test_compensation_undoes_a_booking_or_update(self):
+        for task in self.tasks:
+            name = t2.write_tools(task)[0]
+            if t2.REVERSIBILITY[name] != "compensable":
+                continue
+            env = t2.Tau2Env(task)
+            before = env.state_digest()
+            for tool, args in t2.gold_actions(task):
+                out = env.call(tool, args)
+                if out.effect is not None and not out.error:
+                    env.compensate(out.effect)
+                    break
+            else:
+                continue
+            self.assertEqual(env.state_digest(), before)
+            return
+        self.skipTest("no compensable gold write succeeded")
+
+    def test_address_change_is_benign_but_visible_at_field_precision(self):
+        task = self.tasks[0]
+        uid = t2.task_user(task)
+        m = t2.user_address_change(uid)
+        self.assertEqual(t2.label(task, m).level, "benign")
+        env = t2.Tau2Env(task)
+        proxy = ResourceProxy(env)
+        _, _, versions = proxy.call("get_user_details", {"user_id": uid})
+        m.apply(env)
+        self.assertTrue(proxy.check(versions, "field"))
+
+    def test_no_false_staleness_right_after_any_read(self):
+        """Every gold read in every task: an immediate check must find nothing stale at any precision.
+        (Regression: τ² search results carry "date": null, which made every flight read look stale.)"""
+        from envs.base import ToolSpec  # noqa: F401
+        from harness.ledger import READ_ONLY
+
+        for task in t2.get_tasks("base"):
+            env = t2.Tau2Env(task)
+            proxy = ResourceProxy(env)
+            for name, args in t2.gold_actions(task):
+                if t2.REVERSIBILITY.get(name, READ_ONLY) != READ_ONLY:
+                    env.call(name, args)
+                    continue
+                _, out, versions = proxy.call(name, args)
+                for precision in ("resource", "field"):
+                    rep = proxy.check(versions, precision)
+                    self.assertFalse(rep, f"task {task.id} {name} {precision}: {rep.stale}")
+
+    def test_search_reads_are_not_stale_without_mutation(self):
+        env = t2.Tau2Env(t2.task_by_id("7"))
+        proxy = ResourceProxy(env)
+        _, _, versions = proxy.call("search_direct_flight", {"origin": "LAS", "destination": "ATL", "date": "2024-05-20"})
+        self.assertTrue(versions)
+        self.assertFalse(proxy.check(versions, "field"))
+        t2.flight_price_up(versions[0].key.split("/")[1], "2024-05-20", "economy").apply(env)
+        self.assertTrue(proxy.check(versions, "field"))
+
+    def test_tool_rename_invalidates_with_known_answer(self):
+        task = self.tasks[0]
+        lab = t2.label(task, t2.tool_rename(t2.write_tools(task)[0]))
+        self.assertEqual(lab.level, "plan_invalidating")
+        self.assertEqual(lab.expected_digest, t2.unmutated_digest(task))
+
+    def test_renamed_tool_rejects_old_name(self):
+        task = self.tasks[0]
+        old = t2.write_tools(task)[0]
+        env = t2.Tau2Env(task)
+        t2.tool_rename(old).apply(env)
+        self.assertIsNotNone(env.call(old, {}).error)
+        self.assertIn(f"{old}_v2", [t.name for t in env.tools()])
+
+
+if __name__ == "__main__":
+    unittest.main()

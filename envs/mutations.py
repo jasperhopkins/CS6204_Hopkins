@@ -45,8 +45,9 @@ class RelevanceLabel:
     plan_before: list
     plan_after: list
     violations: list[str]
-    expected_digest: Any  # digest after executing the post-mutation gold plan
+    expected_digest: Any  # digest after executing the post-mutation gold plan; None if unknown
     authorized: dict[str, int]
+    stale_digest: Any = None  # digest if the original plan is executed on the mutated state
 
     @property
     def relevant(self) -> bool:

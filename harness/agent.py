@@ -1,6 +1,9 @@
 """Minimal ReAct-style tool-calling loop with hook points for detection and repair.
 
-One *step* = one LLM call plus execution of the tool calls it emitted. Hooks:
+One *step* = one LLM call plus execution of the tool calls it emitted. If the
+model replies with text only and a simulated user is attached (τ²-bench), the
+user answers and the loop continues; the episode ends when the user stops.
+Hooks:
 - ``before_llm(state)``: runs before every LLM call (push / periodic triggers fire here)
 - ``before_tool(state, call, spec) -> bool``: runs before every tool call; returning
   False blocks the call (checkpoint triggers and Validate-at-commit fire here)
@@ -36,6 +39,9 @@ class EpisodeState:
     final_answer: str | None = None
     peak_tokens: int = 0
     events: list[dict[str, Any]] = field(default_factory=list)  # detection / repair log
+    user_usage: Usage = field(default_factory=Usage)  # simulator tokens, kept out of agent compute
+    stats: dict[str, int] = field(default_factory=lambda: {"tool_calls": 0, "invalid_calls": 0,
+                                                           "cited_present": 0, "user_turns": 0})
 
     def all_read_sets(self) -> list[ResourceVersion]:
         out = list(self.system_read_set)
@@ -69,9 +75,15 @@ class NoHooks:
         return True
 
 
+class UserChannel(Protocol):
+    def respond(self, state: EpisodeState) -> tuple[str | None, Usage]:
+        """The simulated user's next message, or None when the user ends the conversation."""
+        ...
+
+
 class Agent:
-    def __init__(self, llm: LLMClient, max_steps: int = 30, seed: int = 0) -> None:
-        self.llm, self.max_steps, self.seed = llm, max_steps, seed
+    def __init__(self, llm: LLMClient, max_steps: int = 30, seed: int = 0, user: UserChannel | None = None) -> None:
+        self.llm, self.max_steps, self.seed, self.user = llm, max_steps, seed, user
         self._call_ids = 0
 
     @staticmethod
@@ -96,11 +108,25 @@ class Agent:
         state.ctx.add(Message("assistant", resp.text, list(resp.tool_calls), step=state.step,
                               meta={"llm_call": self._call_ids}))
         if not resp.tool_calls:
+            if self.user is not None:
+                reply, usage = self.user.respond(state)
+                state.user_usage = state.user_usage + usage
+                if reply is not None:
+                    state.stats["user_turns"] += 1
+                    state.ctx.add(Message("user", reply, step=state.step))
+                    return
             if hooks.on_finish(state):
                 state.done, state.final_answer = True, state.final_answer or resp.text
             return
         assistant_msg = state.ctx.messages[-1]
         for n, call in enumerate(resp.tool_calls):
+            state.stats["tool_calls"] += 1
+            state.stats["cited_present"] += int(call.cited_present)
+            if call.error is not None:
+                state.stats["invalid_calls"] += 1
+                state.ctx.add(Message("tool", json.dumps({"error": f"invalid tool call: {call.error}"}),
+                                      tool_call_id=call.id, obs_id=state.proxy.new_obs_id(), step=state.step))
+                continue
             spec = state.env.tool(call.name)
             irreversible = spec is not None and spec.reversibility != READ_ONLY
             if not hooks.before_tool(state, call, irreversible):

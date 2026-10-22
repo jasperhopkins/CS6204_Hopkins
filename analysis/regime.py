@@ -52,8 +52,10 @@ CONFIG_VARS = ("C1_locality", "C2_relevance", "C3_timing", "C4_reversibility",
 
 
 def load(path: str) -> list[dict]:
+    """OK rows with a known correct outcome (rows with success=None, e.g. τ² plan-invalidating
+    mutations whose post-mutation gold is unknown, cannot be scored on correctness)."""
     with open(path) as f:
-        return [r for r in (json.loads(l) for l in f) if r.get("status") == "ok"]
+        return [r for r in (json.loads(l) for l in f) if r.get("status") == "ok" and r.get("success") is not None]
 
 
 def axis_value(r: dict, axis: str) -> float:

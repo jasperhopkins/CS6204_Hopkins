@@ -43,8 +43,10 @@ class Recording:
         return steps
 
 
-def record(agent: Agent, env: Environment, instruction: str, task_id: str, seed: int) -> Recording:
-    state = Agent.start(env, instruction)
+def record(agent: Agent, env: Environment, instruction: str, task_id: str, seed: int,
+           state: EpisodeState | None = None) -> Recording:
+    """``state`` lets an adapter supply its own opening (τ²: agent greeting, then the user speaks)."""
+    state = state if state is not None else Agent.start(env, instruction)
     rec = Recording(task_id, seed, [copy.deepcopy(state)])
     while not state.done and state.step < agent.max_steps:
         agent.step(state)

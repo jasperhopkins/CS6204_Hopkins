@@ -1,6 +1,6 @@
 # Implementation Plan: Cost-Aware Recovery Policies for Context Coherence in Agentic Systems
 
-Status: **planning only. Nothing has been implemented yet.** Drafted 2026-09-28.
+Status: drafted 2026-09-28. **Revised 2026-10-19:** implementation has started (offline harness, toy environment, design and analysis code; see the code directories), and a free **local pilot on the development laptop (phase P1.5, §9A)** now comes before any paid cloud run.
 Companion files:
 - `ASSESSMENT.md`: novelty check, how the scope was revised, expected impact, quality critique, and errors found in the proposal.
 - `references/README.md`: index of 27 downloaded papers (`references/papers/*.pdf`, text in `references/text/`) and the reusable artifacts.
@@ -21,8 +21,9 @@ Citations use arXiv IDs (e.g. [2609.00643]); full entries are in `references/REA
 | Model (systems) | **Qwen3-14B, BF16, SGLang, H100**, the exact REVISE configuration | Baseline parity with REVISE. Qwen3-14B uses pure softmax attention, so prefix caching and KV-sharing Fork behave cleanly. Qwen3.5+ hybrid Gated-DeltaNet models complicate prefix caching ([2411.19379], [2608.30310], open vLLM bug #55766). |
 | Inference runtime | **SGLang** (pin a 0.5.x release, starting from REVISE's 0.5.13); vLLM as fallback | Token-level radix-tree prefix cache fits Fork/Rewind branching, and REVISE used it. Independent 2026 benchmarks report SGLang ahead on prefix-heavy agent workloads. |
 | Harness | A thin custom Python harness with a **resource proxy** that version-stamps every read. Adapters for τ²-bench, mini-SWE-agent and ARE. LangGraph only to run REVISE's adapted baseline. | The detection mechanism has to intercept *every* read, which frameworks hide. mini-SWE-agent is minimal and was used by AgentRewind. |
+| First real-model run | **Local pilot on the development laptop** (RTX 5070 Ti Laptop GPU, 12 GB): Qwen3.5-4B and a 4-bit Qwen3.5-9B on τ²-bench airline, behavioral family only | Costs $0. It shakes out the harness on a real model and measures the token profiles that the whole budget (§10) rests on before any money is spent. See §9A. |
 | Main cost lever | **Counterfactual prefix replay**: record each (task, model, seed) trajectory once, then branch all actions from the same restored prefix | Paired comparisons (lower variance) and prefix-cache hits on API and self-hosted models. This is what makes a 9-action sweep affordable. |
-| Estimated budget | Pilot ≈ **$200**; core study ≈ **$3.9k** (≈ $2.1k with spot GPUs + Batch API + 6-action core); full study ≈ **$5.8k**; minimum-viable ≈ **$600** (all before a 25% contingency) | See §10 |
+| Estimated budget | Local pilot **$0**; cloud pilot ≈ **$140–200**; core study ≈ **$3.9k** (≈ $2.1k with spot GPUs + Batch API + 6-action core); full study ≈ **$5.8k**; minimum-viable ≈ **$600** (all before a 25% contingency) | See §10 |
 
 ---
 
@@ -280,7 +281,8 @@ Rough power check (McNemar, α=0.05, power 0.8, assuming ≈25% discordant pairs
 ## 9. Testing-environment configuration
 
 **Hardware.**
-- Development: a local workstation (any ≥24 GB GPU runs Qwen3.5-9B for harness debugging) plus a CPU-only Docker host.
+- Development and local pilot: the project laptop. NVIDIA GeForce RTX 5070 Ti Laptop GPU (12 GB VRAM, Blackwell, compute capability 12.0, driver 595.58), 30 GB RAM, 24 CPU threads, about 500 GB free disk. It cannot hold Qwen3.5-9B in BF16 (~18 GB), so the local pilot uses smaller or 4-bit models (§9A). Laptop power and thermal limits make its timings unusable for systems-family claims.
+- CPU-only Docker host for E1 containers (the laptop can serve for the pilot).
 - Cloud GPU: on-demand H100 80 GB pods. RunPod Secure H100 SXM is $3.49/h and Community $2.69/h; Lambda is $3.29–4.29/h; Vast.ai marketplace is about $1.49/h (all as of September 2026). Use Community or Vast for behavioral runs, since preemption only delays replay jobs, and Secure/Lambda for systems runs, where noisy neighbours would corrupt latency.
 - CPU sandbox host: 32 vCPU / 64 GB VM for E1 containers (test execution) and E2/E3 environments.
 
@@ -295,7 +297,7 @@ Rough power check (McNemar, α=0.05, power 0.8, assuming ≈25% discordant pairs
 - Manifests: git SHA of the harness, runtime version, model revision, seed, configuration vector.
 - Raw traces released under a permissive licence (ODC-BY-compatible, given the SWE-chat derivation).
 
-**Proposed layout (no files created yet).**
+**Layout** (harness/, envs/, experiments/, analysis/ exist as of 2026-10-19; mining/ and serving/ pending).
 ```
 harness/        proxy, version store, dependency records, actions R0–R8
 envs/           tau2_adapter/, coding_adapter/, are_adapter/, mutation operators
@@ -305,6 +307,83 @@ experiments/    design matrices (CSV), preregistration
 runs/           JSONL outputs (gitignored)
 analysis/       frontier and regime-map code
 ```
+
+---
+
+## 9A. Local pilot on the development laptop (phase P1.5, $0)
+
+**Why first.** The cloud budget in §10 rests on assumed token profiles, assumed throughput, and an untested harness. The single largest uncertainty, E1 tokens per episode, could double E1 cost (§10, Sensitivity). All of these can be measured for free on the laptop. Bugs found locally would otherwise be paid for at H100 rates (the cloud pilot had budgeted ~20 GPU-hours for harness debugging).
+
+**What it is not.** It produces no results for the paper:
+- The models are smaller than the study's ladder, and the 9B is quantized.
+- The user simulator is weaker than planned.
+- Laptop timings are throttled.
+
+Every number from it is used only to fix the harness and re-estimate the budget.
+
+### 9A.1 Models (fit in 12 GB with room for KV cache)
+
+| Role | Model | Precision | Approx. weights | Why |
+|---|---|---|---|---|
+| Agent, weak point | Qwen3.5-4B | BF16 | ~8 GB | Same family as the study ladder (§3.3). Unquantized, so its tool-calling behaviour is representative. |
+| Agent, stronger point | Qwen3.5-9B (`mssfj/Qwen3.5-9B-GPTQ-INT4`, pinned; AutoRound and NVFP4 checkpoints as fallbacks) | 4-bit GPTQ | ~7.7 GB | Same model as the study's weak tier. Gives a second capability point for an early (non-reportable) RQ4 sanity check. Quantization is a confound, noted in the pilot report. |
+| Runtime check (softmax attention) | Qwen3-4B | BF16 | ~8 GB | Same architecture family as the systems-family model (Qwen3-14B), so prefix-cache correctness and Fork/Rewind KV reuse can be checked without the hybrid-attention caveat (§3.3). |
+| User simulator (τ²) | Same model as the agent, temperature 0 | — | shared server | A self-hosted 27B (§3.1, E2) does not fit. The simulator stays fixed across all actions within a run, so action comparisons remain paired. Its weakness is a pilot-only deviation. |
+
+Qwen3.5 models' hybrid Gated-DeltaNet layers keep full-attention KV on only a fraction of layers, which leaves more room for context on 12 GB. Context is capped at 32k tokens for the pilot. That is enough for τ² and for the smaller E1 tasks.
+
+### 9A.2 Runtime
+
+**Decision (tested on the laptop, 2026-10-19): vLLM 0.31.0.** SGLang 0.5.21 is the automatic fallback.
+
+| Probe (Qwen3.5-4B) | vLLM 0.31.0 | SGLang 0.5.21 |
+|---|---|---|
+| Starts on 12 GB | yes, 24k context, 4 concurrent sequences (32k does not fit) | yes, 32k context, 4 sequences |
+| Tool calls valid (`qwen3_coder` parser), multi-turn template | 11/12 (one genuine model error), 4/4 | 12/12, 4/4 |
+| Prefix-cache correctness (greedy, cold vs warm) | 10/10 identical, no NaN | 8/10 identical (**fails**) |
+| Decode throughput (8 concurrent requests) | 177 tok/s (238 tok/s for the 9B GPTQ) | 42 tok/s |
+
+Setup findings that the overnight script now handles:
+- The laptop has no system CUDA toolkit. The pip-installed CUDA wheels include `nvcc`, so the launcher points `CUDA_HOME` at them, adds `ninja`, and creates the unversioned `libcudart.so` symlink that just-in-time kernel builds link against.
+- The runtimes pull `nvcc` 13.4 next to torch's CUDA 13.0 headers, which FlashInfer rejects. CUDA 13.0 headers in turn clash with this distro's glibc (`rsqrt`). The fix is to install `nvcc` and runtime headers together at 13.4, which stays ABI-compatible with torch's cu130 build.
+- FP8 KV cache is disabled because it requires a just-in-time build. Memory is managed with concurrency and context length instead.
+- SGLang's `--language-model-only` is rejected for Qwen3.5. vLLM's `--language-model-only` works and skips the vision tower.
+- Qwen3.5 omits optional tool parameters, so the `relied_on` citation field is marked required (a missing value is counted, never treated as an invalid call). The model then fills it every time, but mostly with `[]`, an early signal that model-declared dependencies (RQ5) may be weak at this size.
+
+Other details:
+- One model is loaded at a time, with sequential model swaps between blocks.
+- The harness's spend guard allows localhost endpoints with `AGOS_ALLOW_LOCAL=1`. Paid endpoints still need `AGOS_ALLOW_SPEND=1`, which the local pilot never sets.
+- How to run it: `scripts/run_local_pilot.sh --background`. Results go to `runs/local_pilot/current/report.md`.
+
+### 9A.3 Scope
+
+| Block | Env | Tasks | Configs | Actions | Seeds | Models | Arms |
+|---|---|---|---|---|---|---|---|
+| L0 smoke | toy airline + τ² airline | 3 + 5 | 2 | 11 (all) | 1 | Qwen3.5-4B | ~180 |
+| L1 behavioral pilot | τ² airline | 10 | 4 | 6 (core) | 2 | 4B, 9B-4bit | 2 × 480 |
+| L2 E1 probe | coding (small repos, ≤32k ctx) | 5 | 2 | 6 (core) | 1 | Qwen3.5-4B | 60 |
+| L3 runtime checks | — | — | — | — | — | Qwen3-4B, Qwen3.5-4B | n/a |
+
+The four L1 configurations are chosen to span relevance (benign vs plan-invalidating) × timing (pending vs committed), with field precision, checkpoint trigger, and tool-declared dependencies held fixed.
+
+Estimated wall-clock: E2 episodes are output-bound (~3k output tokens). At a conservative ~300–600 aggregate decode tok/s with batching, L1 takes roughly 1–3 hours per model. Overnight runs cover everything. The pilot measures the real figure.
+
+### 9A.4 Measurements and go/no-go gate to the cloud pilot (P2)
+
+| Check | Pass criterion |
+|---|---|
+| Tool-call parsing | < 2% of LLM calls produce unparseable or schema-invalid tool calls. This is the main self-hosting pitfall noted in §3.4. |
+| Model-declared dependencies (C8) | The `relied_on` field is filled on ≥ 80% of tool calls. Faithfulness against the τ² gold dependencies is reported but not gated. |
+| Replay fidelity | Resuming from a recorded checkpoint reproduces the recorded next action in ≥ 90% of cases at temperature 0. |
+| Prefix-cache correctness (L3) | With vs without a prefix-cache hit, greedy outputs match token for token on 50 prompts, and no NaN logits appear (cf. vLLM #55766). Run on both the hybrid and the softmax model. |
+| Token profiles | Measured input/output/cached tokens per episode for E2 (and E1 from L2). Fed into `experiments/cost_model.py --profile`, which re-estimates §10 before any cloud spend. |
+| Harness integrity | Every repair action completes without crashing on real model output; effect-ledger counts match τ²'s own DB diff on 20 spot-checked episodes. |
+
+If any gate fails, fix it locally and rerun. Nothing moves to paid hardware until all six pass.
+
+### 9A.5 Optional: move more of the study onto the laptop
+
+If L1 shows enough throughput, the **Core-open 9B block** (§7) could also run locally. That would save ~$260, but it takes days of laptop time and uses a 4-bit 9B. The study's 9B point would then be quantized for *all* of its runs, which is acceptable only if applied consistently. Decide after the pilot (§12, decision 4).
 
 ---
 
@@ -352,8 +431,9 @@ Per-episode suffix token profile. These are assumptions to be replaced by pilot 
 
 | Block | Computation | Cost |
 |---|---|---|
-| E0 trace mining | CPU only; optional LLM labelling of about 2k candidate events with a local model | **≈ $0–25** |
-| Pilot (E2 only: 10 tasks × 4 configs × 9 actions × 2 seeds, 27B + Sonnet 5; plus ~20 GPU-h harness debugging) | 720 × $0.105 + (720/500 + 20) GPU-h × $3 | **≈ $140–200** |
+| E0 trace mining | CPU only; optional LLM labelling of about 2k candidate events with a local model (can run on the laptop) | **≈ $0–25** |
+| Local pilot (§9A) | Laptop GPU | **$0** |
+| Cloud pilot (E2 only: 10 tasks × 4 configs × 9 actions × 2 seeds, 27B + Sonnet 5; plus ~20 GPU-h harness debugging) | 720 × $0.105 + (720/500 + 20) GPU-h × $3. After the local pilot most debugging is done, so the 20 GPU-h (~$60) is likely to shrink. | **≈ $80–200** |
 | Core-open, 9B (E1 + E2, 25,920 each) | (64.8 + 21.6) GPU-h × $3 | **$260** |
 | Core-open, 27B | (152 + 52) GPU-h × $3 | **$610** |
 | User simulator for E2 (self-hosted 27B; ~40% extra E2 GPU time across all E2 blocks) | ≈ 45 GPU-h × $3 | **$135** |
@@ -384,13 +464,14 @@ Per-episode suffix token profile. These are assumptions to be replaced by pilot 
 
 ---
 
-## 11. Phased roadmap (no implementation started)
+## 11. Phased roadmap
 
 | Phase | Deliverable | Gate to next phase |
 |---|---|---|
 | P0 (1–2 wk) | SWE-chat access; E0 mining scripts; prevalence report | If uninstrumented staleness is vanishingly rare, pivot the motivation to multi-agent shared state (E2) and say so |
-| P1 (2 wk) | Resource proxy + version store; τ² adapter; mutation operators; replay engine; runtime pinned and prefix-cache correctness validated | Replay fidelity: resumed prefixes reproduce recorded next-step distributions |
-| P2 (1 wk) | Pilot (§10.3); measured token profiles; cost model re-estimated | Budget re-approval |
+| P1 (2 wk) | Resource proxy + version store; τ² adapter; mutation operators; replay engine *(proxy, replay, actions, toy env done 2026-10-19; τ² adapter pending)* | Offline tests pass on the toy environment |
+| **P1.5 (≈1 wk)** | **Local pilot on the laptop (§9A): runtime pinned and validated on sm_120, prefix-cache correctness, replay fidelity, measured token profiles, cost model re-run** | **All six §9A.4 checks pass** |
+| P2 (1 wk) | Cloud pilot (§10.3) with the study's real models (27B + Sonnet 5) | Budget re-approval using the re-estimated §10 |
 | P3 (1 wk) | Preregistration (OSF): hypotheses, design matrices, analysis code on synthetic data | — |
 | P4 (3–4 wk) | Core runs E1/E2; systems family | — |
 | P5 (2 wk) | Regime maps, held-out policy evaluation, write-up; optional E3 / 122B / Opus | — |
@@ -402,7 +483,7 @@ Per-episode suffix token profile. These are assumptions to be replaced by pilot 
 1. **Budget tier**: minimum-viable (~$0.6k), core (~$2.1–3.9k) or full (~$5.8k)? This determines whether 122B, Opus and E3 are in scope.
 2. **Frontier provider**: this plan uses Claude Sonnet 5 as the closed frontier model. Adding a second provider (e.g. a GPT-5.x model) strengthens generality claims at roughly +$1.8k.
 3. **E1 task source**: MettleBench (recommended) or SWE-bench Verified subset?
-4. **Local GPU**: if you have a ≥24 GB GPU, all 9B runs and harness development can be free.
+4. **Local GPU** (partly resolved): the laptop has a 12 GB RTX 5070 Ti Laptop GPU, enough for harness development and the local pilot (§9A), but not for BF16 9B. Still open: after the pilot, whether to run the Core-open 9B block locally in 4-bit (§9A.5).
 5. **Contact REVISE authors** for their artifact? This would make the baseline an exact port rather than a re-implementation.
 
 ---
