@@ -167,6 +167,35 @@ class EmptyTurnRetry(unittest.TestCase):
         self.assertEqual(len(state.llm_calls), 2)  # the empty attempt still counts as compute
 
 
+class EmptyTurnFallback(unittest.TestCase):
+    @staticmethod
+    def _client(text, seen):
+        from harness.llm import LLMResponse, Usage
+
+        class C:
+            def complete(self, system, messages, tools, seed):
+                seen.append(text)
+                return LLMResponse(text, [], Usage(10, 0, 0, 5), "c")
+        return C()
+
+    def test_fallback_gets_one_attempt_after_the_retries(self):
+        seen = []
+        agent = Agent(self._client("", seen), max_steps=1, fallback=self._client("Hello!", seen))
+        state = Agent.start(ToyAirlineEnv(), "hi")
+        agent.step(state)
+        self.assertEqual(seen, ["", "", "", "Hello!"])
+        self.assertEqual(state.ctx.messages[-1].content, "Hello!")
+        self.assertEqual((state.stats["empty_fallbacks"], state.stats["empty_to_user"]), (1, 0))
+        self.assertEqual(len(state.llm_calls), 4)
+
+    def test_an_empty_turn_that_survives_is_counted(self):
+        seen = []
+        agent = Agent(self._client("", seen), max_steps=1, fallback=self._client("", seen))
+        state = Agent.start(ToyAirlineEnv(), "hi")
+        agent.step(state)
+        self.assertEqual(state.stats["empty_to_user"], 1)
+
+
 class Labels(unittest.TestCase):
     def test_every_toy_operator_gets_a_label(self):
         for tid, ops in OPERATORS.items():

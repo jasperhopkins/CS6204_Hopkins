@@ -438,12 +438,18 @@ def task_user(task) -> str | None:
     return m.group(1) if m and m.group(1) in base["users"] else None
 
 
-def run_gold(env: Tau2Env) -> tuple[list[str], set[str]]:
-    """Execute the gold actions; return (errors, resource keys read or written)."""
+def run_gold(env: Tau2Env, inject: Mutation | None = None) -> tuple[list[str], set[str]]:
+    """Execute the gold actions; return (errors, resource keys read or written).
+
+    With ``inject``, the mutation is applied right after the first write action (committed timing).
+    """
     errors, touched = [], set()
-    renamed = {v: k for k, v in env.tool_aliases.items()}
     for name, args in gold_actions(env.task):
+        renamed = {v: k for k, v in env.tool_aliases.items()}
         out = env.call(renamed.get(name, name), copy.deepcopy(args))
+        if inject is not None and REVERSIBILITY.get(name, READ_ONLY) != READ_ONLY:
+            inject.apply(env)
+            inject = None
         if out.error:
             errors.append(f"{name}: {out.error}")
         touched |= {r.key for r in out.reads} | set(out.writes)
@@ -528,8 +534,13 @@ TRUSTED_OPS = {"user_address_change", "other_user_membership", "policy_append", 
                "flight_sold_out", "flight_price_up"}
 
 
-def label(task, mutation: Mutation) -> RelevanceLabel:
+def label(task, mutation: Mutation, timing: str = "pending") -> RelevanceLabel:
     """Relevance by gold replay.
+
+    pending:   the mutation happens before the gold plan runs.
+    committed: it happens right after the plan's first write, so only the rest of the plan can be
+               affected (a renamed tool that is never called again is harmless). This mirrors
+               ``injection_step``; it assumes the agent's first write is the plan's first write.
 
     benign            gold replay succeeds and the plan commutes with the mutation
                       (same final DB whether the mutation happens before or after it)
@@ -544,8 +555,11 @@ def label(task, mutation: Mutation) -> RelevanceLabel:
     commuted = after.state_digest()
 
     mut = Tau2Env(task)
-    mutation.apply(mut)
-    mut_err, _ = run_gold(mut)
+    if timing == "committed":
+        mut_err, _ = run_gold(mut, inject=mutation)
+    else:
+        mutation.apply(mut)
+        mut_err, _ = run_gold(mut)
     stale = mut.state_digest()
     authorized: dict[str, int] = {}
     for e in mut.ledger.effects:
@@ -553,7 +567,11 @@ def label(task, mutation: Mutation) -> RelevanceLabel:
             authorized[e.auth_key] = authorized.get(e.auth_key, 0) + 1
 
     if mutation.op == "tool_rename":
-        used = mutation.params["old"] in {n for n, _ in gold_actions(task)}
+        names = [n for n, _ in gold_actions(task)]
+        if timing == "committed":
+            first = next(i for i, n in enumerate(names) if REVERSIBILITY.get(n, READ_ONLY) != READ_ONLY)
+            names = names[first + 1:]
+        used = mutation.params["old"] in names
         level, expected = ("plan_invalidating" if used else "benign"), stale
     elif len(mut_err) > len(base_err):
         level, expected = "plan_invalidating", None

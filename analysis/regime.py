@@ -51,11 +51,20 @@ CONFIG_VARS = ("C1_locality", "C2_relevance", "C3_timing", "C4_reversibility",
                "C6_trigger", "C7_precision", "C8_dep_source", "C9_compaction")
 
 
-def load(path: str) -> list[dict]:
+def load(path: str, solved_baseline: bool = False) -> list[dict]:
     """OK rows with a known correct outcome (rows with success=None, e.g. τ² plan-invalidating
-    mutations whose post-mutation gold is unknown, cannot be scored on correctness)."""
+    mutations whose post-mutation gold is unknown, cannot be scored on correctness).
+
+    Arms where an empty agent turn reached the simulated user are dropped: the simulator then talks in
+    the agent's voice and the episode no longer tests the agent. With ``solved_baseline``, only arms
+    branched from a recording that solved the task are kept (rows without the flag are kept).
+    """
     with open(path) as f:
-        return [r for r in (json.loads(l) for l in f) if r.get("status") == "ok" and r.get("success") is not None]
+        rows = [r for r in (json.loads(l) for l in f) if r.get("status") == "ok" and r.get("success") is not None]
+    rows = [r for r in rows if not r.get("n_empty_to_user")]
+    if solved_baseline:
+        rows = [r for r in rows if r.get("baseline_success") is not False]
+    return rows
 
 
 def axis_value(r: dict, axis: str) -> float:

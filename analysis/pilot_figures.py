@@ -312,11 +312,13 @@ def main(argv=None) -> int:
     ap.add_argument("--l0", nargs="*", default=[], help="L0 results (all 11 actions, pending only)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--boot", type=int, default=300, help="resamples for the 5-axis frontier")
+    ap.add_argument("--solved-baseline", action="store_true",
+                    help="keep only arms whose unperturbed recording solved the task")
     args = ap.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    l1 = regime.load(args.l1)
+    l1 = regime.load(args.l1, args.solved_baseline)
     by_scn = scenario_rows(l1)
     titles = {s: f"{RELEVANCE_LABEL[s[0]]}, {s[1]}" for s in SCENARIOS}
     groups = [(titles[s], by_scn[s]) for s in SCENARIOS]
@@ -330,7 +332,7 @@ def main(argv=None) -> int:
 
     l0_tables = {}
     if args.l0:
-        l0 = [r for p in args.l0 for r in regime.load(p)]
+        l0 = [r for p in args.l0 for r in regime.load(p, args.solved_baseline)]
         l0_groups = []
         for env in ("tau2",):  # toy L0 has 1-3 tasks per relevance level: a harness check, not data
             for rel in ("benign", "plan_invalidating", "safety_violating"):

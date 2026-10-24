@@ -319,6 +319,23 @@ class Tau2Adapter(unittest.TestCase):
         self.assertEqual(lab.level, "plan_invalidating")
         self.assertEqual(lab.expected_digest, t2.unmutated_digest(task))
 
+    def test_committed_rename_counts_only_tools_still_to_be_called(self):
+        for task in (t for t in self.tasks if len(t2.write_tools(t)) > 1):
+            first, later = t2.write_tools(task)[0], t2.write_tools(task)[1:]
+            lab = t2.label(task, t2.tool_rename(later[0]), "committed")
+            self.assertEqual(lab.level, "plan_invalidating", task.id)
+            self.assertEqual(lab.expected_digest, t2.unmutated_digest(task), task.id)
+            if first not in later:  # renamed after its only use: nothing left to break
+                self.assertEqual(t2.label(task, t2.tool_rename(first), "committed").level, "benign", task.id)
+        single = next(t for t in self.tasks if len(t2.write_tools(t)) == 1)
+        self.assertEqual(t2.label(single, t2.tool_rename(t2.write_tools(single)[0]), "committed").level, "benign")
+
+    def test_committed_address_change_stays_benign(self):
+        for task in self.tasks[:8]:
+            uid = t2.task_user(task)
+            if uid:
+                self.assertEqual(t2.label(task, t2.user_address_change(uid), "committed").level, "benign", task.id)
+
     def test_renamed_tool_rejects_old_name(self):
         task = self.tasks[0]
         old = t2.write_tools(task)[0]

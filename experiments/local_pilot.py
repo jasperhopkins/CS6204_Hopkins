@@ -366,6 +366,14 @@ class Pilot:
                                   timeout=timeout, retries=self.args.http_retries, enable_thinking=thinking,
                                   alive=alive, progress=self.progress)
 
+    def _agent(self, temperature: float, seed: int, user=None) -> Agent:
+        """The agent under test. With thinking on, a turn that stays empty after the nudged retries gets one
+        last attempt with thinking off (see EMPTY_TURN_NUDGE)."""
+        thinking = not self.args.no_thinking
+        fallback = self._client(temperature, False, self.args.max_tokens) if thinking else None
+        return Agent(self._client(temperature, thinking, self.args.max_tokens), self.args.max_steps, seed,
+                     user=user, fallback=fallback)
+
     def stop_server(self) -> None:
         if self.server is not None:
             self.server.stop()
@@ -489,16 +497,27 @@ class Pilot:
                 benign = next(((m, l) for m, l in labs if l.level == "benign"), None)
                 invalid = next(((m, l) for m, l in labs if l.level in ("plan_invalidating", "safety_violating")), None)
                 specs.append({"task_id": tid, "task": task, "benign": benign, "invalid": invalid,
-                              "reversibility": "irreversible" if tid == "T3_delay_comp" else "compensable"})
+                              "reversibility": "irreversible" if tid == "T3_delay_comp" else "compensable",
+                              "gold_digest": toy_mut.unmutated_digest(task)})
         elif env_kind == "tau2":
-            tasks = sorted((t for t in t2.get_tasks("base") if t2.write_tools(t)), key=lambda t: int(t.id))
+            # Tasks whose plan writes more than once come first: only they have a plan-breaking change after
+            # the first commit, so every situation is then measured on the same tasks.
+            tasks = sorted((t for t in t2.get_tasks("base") if t2.write_tools(t)),
+                           key=lambda t: (len(t2.write_tools(t)) < 2, int(t.id)))
             for task in tasks[:n_tasks]:
                 uid = t2.task_user(task)
+                writes = t2.write_tools(task)
                 b = t2.user_address_change(uid) if uid else t2.policy_append()
-                i = t2.tool_rename(t2.write_tools(task)[0])
+                i = t2.tool_rename(writes[0])
+                # After the first write, renaming that tool is only plan-breaking if the plan calls a write
+                # tool again; rename the next one it calls. Tasks with a single write get no such situation.
+                ic = t2.tool_rename(writes[1]) if len(writes) > 1 else None
                 specs.append({"task_id": f"tau2-{task.id}", "task": task, "benign": (b, t2.label(task, b)),
                               "invalid": (i, t2.label(task, i)),
-                              "reversibility": t2.REVERSIBILITY[t2.write_tools(task)[0]]})
+                              "benign@committed": (b, t2.label(task, b, "committed")),
+                              "invalid@committed": (ic, t2.label(task, ic, "committed")) if ic else None,
+                              "reversibility": t2.REVERSIBILITY[writes[0]],
+                              "gold_digest": t2.unmutated_digest(task)})
         elif env_kind == "coding":
             for tid, task in list(coding_env.TASKS.items())[:n_tasks]:
                 b, i = coding_env.util_reformatted(task), coding_env.helper_renamed(task)
@@ -539,8 +558,7 @@ class Pilot:
 
         def go():
             env, instruction, user, state = self._new_env_and_state(env_kind, spec, user_client)
-            agent = Agent(self._client(temperature, not self.args.no_thinking, self.args.max_tokens),
-                          self.args.max_steps, seed, user=user)
+            agent = self._agent(temperature, seed, user=user)
             return record(agent, env, instruction or "", spec["task_id"], seed, state=state)
 
         rec = self._with_recovery(go)
@@ -575,14 +593,16 @@ class Pilot:
 
         # Phase B: arms
         arm_jobs = []
+        no_situation = 0
         for s in specs:
             for seed in range(seeds):
                 rec = recs.get((s["task_id"], seed))
                 if rec is None:
                     continue
                 for kind, timing in configs:
-                    pair = s.get(kind)
+                    pair = s.get(f"{kind}@{timing}", s.get(kind))
                     if pair is None:
+                        no_situation += 1
                         continue
                     mut, lab = pair
                     k = injection_step(rec, mut, timing)
@@ -594,8 +614,11 @@ class Pilot:
 
         def run_arm(job):
             key, s, seed, rec, kind, timing, mut, lab, k, action = job
+            gold = s.get("gold_digest")
             base = {"key": key, "block": block, "env": env_kind, "model": model_key, "task": s["task_id"],
                     "seed": seed, "config_id": f"{kind}-{timing}", "action": action, "mutation": mut.describe(),
+                    # did the unperturbed recording solve the task? (None: unknown for this environment)
+                    "baseline_success": None if gold is None else rec.final.env.state_digest() == gold,
                     "C1_locality": mut.locality, "C2_relevance": lab.level, "C3_timing": timing,
                     "C4_reversibility": s["reversibility"], "C6_trigger": "checkpoint_tool",
                     "C7_precision": "field", "C8_dep_source": "tool", "C9_compaction": "none"}
@@ -604,8 +627,7 @@ class Pilot:
             t0 = time.time()
 
             def go():
-                agent = Agent(self._client(temperature, not self.args.no_thinking, self.args.max_tokens),
-                              self.args.max_steps, seed)
+                agent = self._agent(temperature, seed)
                 if env_kind == "tau2":
                     agent.user = t2.Tau2User(user_client, s["task"])
                 cfg = DetectionConfig(trigger="checkpoint_tool", precision="field", dep_source="tool",
@@ -624,7 +646,8 @@ class Pilot:
                     "repair_loops": sum(1 for e in st.events if e["kind"] == "repair_loop"),
                     "final_digest": str(st.env.state_digest())[:64]}
 
-        self.log.info("%s: %d recordings, %d arms to run (%d already done)", block, len(recs), len(arm_jobs), len(done))
+        self.log.info("%s: %d recordings, %d arms to run (%d already done); %d recording-situation pairs have no "
+                      "suitable change", block, len(recs), len(arm_jobs), len(done), no_situation)
         with ThreadPoolExecutor(self.args.workers) as ex:
             futs = {}
             it = iter(arm_jobs)

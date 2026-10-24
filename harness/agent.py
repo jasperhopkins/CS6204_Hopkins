@@ -42,7 +42,8 @@ class EpisodeState:
     user_usage: Usage = field(default_factory=Usage)  # simulator tokens, kept out of agent compute
     stats: dict[str, int] = field(default_factory=lambda: {"tool_calls": 0, "invalid_calls": 0,
                                                            "cited_present": 0, "user_turns": 0,
-                                                           "empty_turns": 0})
+                                                           "empty_turns": 0, "empty_fallbacks": 0,
+                                                           "empty_to_user": 0})
 
     def all_read_sets(self) -> list[ResourceVersion]:
         out = list(self.system_read_set)
@@ -86,21 +87,27 @@ class UserChannel(Protocol):
 # its turn inside the thinking block ("Let me inform the user...") with finish_reason=stop; passing
 # that empty turn on makes the τ² user simulator answer in the agent's voice.
 EMPTY_TURN_NUDGE = "Your last turn ended without a message to the user or a tool call. Reply to the user now, or call a tool."
+# If every nudged retry is still empty, one last attempt goes to `fallback` (for Qwen3.5, the same model with
+# thinking off, which cannot end inside a thinking block). An empty turn that survives even that is counted
+# in stats["empty_to_user"] so analysis can drop the arm.
 
 
 class Agent:
     def __init__(self, llm: LLMClient, max_steps: int = 30, seed: int = 0, user: UserChannel | None = None,
-                 empty_retries: int = 2) -> None:
+                 empty_retries: int = 2, fallback: LLMClient | None = None) -> None:
         self.llm, self.max_steps, self.seed, self.user = llm, max_steps, seed, user
-        self.empty_retries = empty_retries
+        self.empty_retries, self.fallback = empty_retries, fallback
         self._call_ids = 0
 
     def _complete(self, state: EpisodeState) -> tuple[Any, list[int]]:
         """One agent turn. Every attempt is a real call and is recorded as compute."""
         ids = []
         messages = state.ctx.messages
-        for attempt in range(1 + self.empty_retries):
-            resp = self.llm.complete(state.system, messages, state.tool_schemas, seed=self.seed + attempt)
+        clients = [self.llm] * (1 + self.empty_retries) + ([self.fallback] if self.fallback is not None else [])
+        for attempt, llm in enumerate(clients):
+            if attempt == 1 + self.empty_retries:
+                state.stats["empty_fallbacks"] = state.stats.get("empty_fallbacks", 0) + 1  # .get: older pickled states
+            resp = llm.complete(state.system, messages, state.tool_schemas, seed=self.seed + attempt)
             self._call_ids += 1
             ids.append(self._call_ids)
             state.llm_calls.append(CallRecord(self._call_ids, state.branch, state.step, resp.usage))
@@ -108,6 +115,8 @@ class Agent:
                 break
             state.stats["empty_turns"] += 1
             messages = state.ctx.messages + [Message("system", EMPTY_TURN_NUDGE, step=state.step)]
+        else:
+            state.stats["empty_to_user"] = state.stats.get("empty_to_user", 0) + 1
         return resp, ids
 
     @staticmethod
