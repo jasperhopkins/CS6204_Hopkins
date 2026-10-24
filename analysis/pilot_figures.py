@@ -43,6 +43,7 @@ DIVERGING = LinearSegmentedColormap.from_list("blue_gray_red", ["#e34948", "#f0e
 
 SCENARIOS = [("benign", "pending"), ("benign", "committed"), ("plan_invalidating", "pending"),
              ("plan_invalidating", "committed")]
+MODEL = ""  # set in main(); used in figure titles
 RELEVANCE_LABEL = {"benign": "Benign (address change)", "plan_invalidating": "Plan-invalidating (tool rename)"}
 
 
@@ -246,7 +247,7 @@ def regime_figure(by_scn: dict, scales: dict, path: Path) -> dict:
         ax.tick_params(length=0)
         ax.set_title(name.replace("_", " "), fontsize=10, color=INK, loc="left")
     axes[0].set_ylabel("C2 relevance (C1 locality co-varies)", fontsize=9, color=INK_2)
-    fig.suptitle("Regime map, L1 τ² on qwen3.5-4b: best action by mean utility. Faded and hatched = P(best) < 0.8",
+    fig.suptitle(f"Regime map, L1 τ² on {MODEL}: best action by mean utility. Faded and hatched = P(best) < 0.8",
                  fontsize=10.5, color=INK, x=0.02, ha="left")
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     fig.savefig(path, dpi=150, facecolor=SURFACE)
@@ -293,7 +294,7 @@ def delta_figure(by_scn: dict, scales: dict, path: Path) -> dict:
     cb.set_label("utility minus R0 (blue = better than ignoring)", fontsize=8, color=INK_2)
     cb.ax.tick_params(labelsize=7, colors=INK_2)
     cb.outline.set_visible(False)
-    fig.suptitle("Utility gain over Ignore (R0), L1 τ² on qwen3.5-4b.  * = 95% task-bootstrap CI excludes 0",
+    fig.suptitle(f"Utility gain over Ignore (R0), L1 τ² on {MODEL}.  * = 95% task-bootstrap CI excludes 0",
                  fontsize=10.5, color=INK, x=0.02, ha="left")
     fig.savefig(path, dpi=150, facecolor=SURFACE, bbox_inches="tight")
     plt.close(fig)
@@ -312,6 +313,7 @@ def main(argv=None) -> int:
     ap.add_argument("--l0", nargs="*", default=[], help="L0 results (all 11 actions, pending only)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--boot", type=int, default=300, help="resamples for the 5-axis frontier")
+    ap.add_argument("--model", help="model key to analyse (required when the results hold more than one)")
     ap.add_argument("--solved-baseline", action="store_true",
                     help="keep only arms whose unperturbed recording solved the task")
     args = ap.parse_args(argv)
@@ -319,20 +321,27 @@ def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     l1 = regime.load(args.l1, args.solved_baseline)
+    models = sorted({r["model"] for r in l1})
+    if args.model is None and len(models) > 1:
+        raise SystemExit(f"results hold several models {models}; pick one with --model")
+    model = args.model or models[0]
+    global MODEL
+    MODEL = model
+    l1 = [r for r in l1 if r["model"] == model]
     by_scn = scenario_rows(l1)
     titles = {s: f"{RELEVANCE_LABEL[s[0]]}, {s[1]}" for s in SCENARIOS}
     groups = [(titles[s], by_scn[s]) for s in SCENARIOS]
     tok = pareto_figure(groups, "tokens", "Total tokens per episode, thousands (incl. cached and discarded)",
                         out / "pareto_tokens_l1.png",
-                        f"Success vs compute, L1 τ² on qwen3.5-4b ({len(l1)} arms; 95% task-bootstrap CIs)",
+                        f"Success vs compute, L1 τ² on {model} ({len(l1)} arms; 95% task-bootstrap CIs)",
                         scale=1000.0)
     lat = pareto_figure(groups, "steps", "Agent steps after the mutation (logical latency)",
                         out / "pareto_latency_l1.png",
-                        f"Success vs latency, L1 τ² on qwen3.5-4b ({len(l1)} arms; 95% task-bootstrap CIs)")
+                        f"Success vs latency, L1 τ² on {model} ({len(l1)} arms; 95% task-bootstrap CIs)")
 
     l0_tables = {}
     if args.l0:
-        l0 = [r for p in args.l0 for r in regime.load(p, args.solved_baseline)]
+        l0 = [r for p in args.l0 for r in regime.load(p, args.solved_baseline) if r["model"] == model]
         l0_groups = []
         for env in ("tau2",):  # toy L0 has 1-3 tasks per relevance level: a harness check, not data
             for rel in ("benign", "plan_invalidating", "safety_violating"):
