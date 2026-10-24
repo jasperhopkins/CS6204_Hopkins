@@ -16,6 +16,7 @@ STOP="${STOP:-$REPO/runs/local_pilot/STOP}"
 MAX_RUNS="${MAX_RUNS:-6}"
 PILOT_CMD="${PILOT_CMD:-scripts/run_local_pilot.sh}"  # overridable for tests
 POLL="${POLL:-60}"
+ONLY="${ONLY:-}"  # optional stage list (in run order) passed to the pilot as --only
 
 if [[ "${1:-}" == "--background" ]]; then
   shift
@@ -32,11 +33,12 @@ on_ac() { grep -qs 1 /sys/class/power_supply/A*/online; }
 
 # Prints "<stages not done> <result lines>" for the current run directory.
 progress() {
-  .venv/bin/python - "$RUN_DIR" <<'EOF'
+  .venv/bin/python - "$RUN_DIR" "$ONLY" <<'EOF'
 import json, sys
 from pathlib import Path
 from experiments.local_pilot import STAGES
 run = Path(sys.argv[1])
+STAGES = sys.argv[2].split(",") if sys.argv[2] else STAGES
 try:
     stages = json.loads((run / "pilot_state.json").read_text())["stages"]
 except (OSError, ValueError, KeyError):
@@ -50,7 +52,7 @@ EOF
 runs=0
 stalled=0
 last=""
-log "watching $RUN_DIR (max $MAX_RUNS launches)"
+log "watching $RUN_DIR (max $MAX_RUNS launches${ONLY:+; stages $ONLY})"
 while true; do
   while pilot_running; do sleep "$POLL"; done
   if [[ -e "$STOP" ]]; then
@@ -83,6 +85,6 @@ while true; do
   last="$todo $lines"
   runs=$((runs + 1))
   log "launch $runs: $todo stages left, $lines result lines so far"
-  $PILOT_CMD
+  if [[ -n "$ONLY" ]]; then $PILOT_CMD --only "$ONLY"; else $PILOT_CMD; fi
   log "launch $runs exited with status $?"
 done

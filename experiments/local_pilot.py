@@ -211,7 +211,11 @@ class Pilot:
     # ------------------------------------------------------------------ main loop
     def run(self) -> int:
         write_manifest(self.run_dir, kind="local-pilot", args=vars(self.args), stages=list(STAGES))
-        stages = [s for s in STAGES if not self.args.only or s in self.args.only.split(",")]
+        # --only also sets the order, so the most valuable stage can go first when time is short
+        stages = self.args.only.split(",") if self.args.only else list(STAGES)
+        unknown = [s for s in stages if s not in STAGES]
+        if unknown:
+            raise SystemExit(f"unknown stages in --only: {unknown}")
         for stage in stages:
             if self.state["stages"].get(stage, {}).get("status") == "done" and stage != "summarize":
                 self.log.info("stage %s already done; skipping", stage)
@@ -849,7 +853,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-dir", default=str(REPO / "runs" / "local_pilot" / "current"))
     ap.add_argument("--hours", type=float, default=10.0, help="wall-clock budget; summarize always runs")
-    ap.add_argument("--only", help="comma-separated stages to run (default: all)")
+    ap.add_argument("--only", help="comma-separated stages to run, in this order (default: all, in STAGES order)")
     ap.add_argument("--runtime-order", default="vllm,sglang",
                     help="runtimes to try in 'select'; the first that passes every probe is kept "
                          "(vLLM won on this laptop: prefix-cache 10/10 vs 8/10, 177 vs 42 tok/s)")
