@@ -64,6 +64,13 @@ SEED_KB: dict[str, Any] = {
 }
 
 
+
+def kb_topic(topic: Any) -> str:
+    """Canonical KB key: real models write "Delay compensation" or "delay-compensation" for the
+    article stored as delay_compensation; without this the read fails and a KB mutation can never
+    go stale (seen in the local pilot)."""
+    return "_".join(str(topic or "").strip().lower().replace("-", " ").split())
+
 class ToyAirlineEnv(Environment):
     def __init__(self) -> None:
         super().__init__()
@@ -116,7 +123,7 @@ class ToyAirlineEnv(Environment):
             ToolSpec("get_reservation", "Get a reservation.", s(reservation_id="string"), READ_ONLY,
                      lambda a: [f"db:reservations/{a.get('reservation_id')}"]),
             ToolSpec("lookup_kb", "Retrieve a knowledge-base article by topic.", s(topic="string"), READ_ONLY,
-                     lambda a: [f"kb:{a.get('topic')}"]),
+                     lambda a: [f"kb:{kb_topic(a.get('topic'))}"]),
             ToolSpec("book_flight", "Book a flight for a user and charge the given payment method.",
                      s(user_id="string", flight_id="string", payment_id="string"), COMPENSABLE,
                      lambda a: [f"db:users/{a.get('user_id')}", f"db:flights/{a.get('flight_id')}", "policy:main"]),
@@ -184,7 +191,7 @@ class ToyAirlineEnv(Environment):
         return ToolOutput({"reservation_id": reservation_id, **content}, [rec])
 
     def _t_lookup_kb(self, topic: str) -> ToolOutput:
-        key = f"kb:{topic}"
+        key = f"kb:{kb_topic(topic)}"
         if self._row(key) is None:
             return ToolOutput(None, error="no article")
         content, rec = self._read(key)

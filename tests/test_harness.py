@@ -57,6 +57,16 @@ class NoFalseStaleness(unittest.TestCase):
             for precision in ("resource", "field"):
                 self.assertFalse(proxy.check(versions, precision), (name, precision))
 
+    def test_kb_topic_is_normalised_so_the_read_can_go_stale(self):
+        env = ToyAirlineEnv()
+        proxy = ResourceProxy(env)
+        from envs.toy_airline.mutations import kb_update
+
+        _, out, versions = proxy.call("lookup_kb", {"topic": "Delay compensation"})  # how real models ask
+        self.assertIsNone(out.error)
+        kb_update("delay_compensation", "gold", 1).apply(env)
+        self.assertEqual(proxy.check(versions, "field").keys, {"kb:delay_compensation"})
+
     def test_repeated_identical_staleness_stops_repairing(self):
         from harness.actions import Coordinator
 
