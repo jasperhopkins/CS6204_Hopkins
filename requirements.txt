@@ -1,5 +1,6 @@
 # Core (offline harness, design, analysis)
 numpy>=2.0
+matplotlib>=3.9  # analysis/pilot_figures.py
 # Optional, only for real model runs (gated behind AGOS_ALLOW_SPEND / AGOS_ALLOW_LOCAL)
 # anthropic
 # openai

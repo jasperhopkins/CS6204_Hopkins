@@ -9,6 +9,18 @@ Citations use arXiv IDs (e.g. [2609.00643]); full entries are in `references/REA
 
 ---
 
+> **Scope revision (2026-10-23).** Kept: E2 (τ² airline) only, with the main fractional design over C1–C4 and C6–C9, the core actions plus R2/R8, and models 9B and 27B, all open-weight. Dropped:
+> - E0 (SWE-chat mining, RQ0)
+> - E1 (coding)
+> - E3 (ARE)
+> - τ² retail
+> - the systems family (C12, in-flight timing)
+> - the OFAT sweeps (C7, C8, C10)
+> - the Sonnet 5 / 122B / Opus blocks
+> - the R4d / STALE side studies
+>
+> R1 was merged into C6 as `checkpoint_commit`. Sections below still describe the original plan where not edited; `report/main.tex` (§ Revised scope) is authoritative.
+
 ## 0. Decisions at a glance
 
 | Decision | Choice | One-line justification |
@@ -182,7 +194,7 @@ The proposal had seven variables: reach/locality, provenance survival under comp
 | C3 | **Mutation timing** relative to the agent | after read, before dependent action ("pending") · during a dependent LLM call ("in-flight", systems family only) · after a dependent **effect is committed** | ✎ (was implicit in "controlled points") | Determines whether Cancel/Avoid/Rewind are even feasible. The committed-effect case is where authorization risk arises [2603.20625]. |
 | C4 | **Effect reversibility** of downstream actions | read-only · compensable (refund, revert) · irreversible | ✚ (split out of "task criticality") | "Criticality" mixed two things: whether an effect can be undone, and how bad a wrong answer is. Rewind's feasibility depends only on the first. |
 | C5 | Cost-of-error profile | latency-sensitive · cost-sensitive · safety-critical (explicit weight vectors) | ✎ (other half of "criticality") | Applied **post hoc** as a scalarization of the five measured axes, so it costs no extra runs. Makes RQ1 falsifiable. |
-| C6 | Detection trigger | push (immediate) · checkpoint (before each tool call; before irreversible calls; at task end) · periodic every N steps | kept | Proposal §3.1 |
+| C6 | Detection trigger | push (immediate) · checkpoint before each tool call (eager) · checkpoint before commits, i.e. any write, plus task end (lazy; absorbs the former R1) | kept, ✎ | Proposal §3.1. Eager vs lazy validation (proposal §2) is tested here with the repair held fixed. The harness also supports periodic and end-only checks; they are outside the design. |
 | C7 | Detection precision / granularity | resource hash · field-level · semantic predicate (oracle) | ✎ (adds the 3rd level) | [2609.29522]: predicate guards had zero benign interventions at full availability. |
 | C8 | Dependency-record source | conservative · tool-declared · model-declared | ✚ | RQ5. The REVISE / PlanFence gap for ReAct agents. |
 | C9 | Provenance survival (compaction) | none compacted · spans older than K compacted (provenance lost) | kept (2 levels, down from open-ended) | REVISE: 50% → 100% recompute as provenance becomes unknown |
@@ -212,7 +224,7 @@ Cancel and Avoid do not finish the task by themselves. REVISE also composes them
 | # | Action | Status | Definition / change | Justification |
 |---|---|---|---|---|
 | R0 | **Ignore** | ✚ (null control) | Do nothing | Required control. Measures the cost of staleness itself. Benign mutations (C2) make it a real competitor. |
-| R1 | **Validate-at-commit** (lazy) | ✚ | Continue optimistically; check versions only before an irreversible effect or at task end, then apply R4 there | The proposal's §2 argues eager abort beats OCC-style lazy validation for LLMs. That is a *hypothesis*, so the lazy alternative must be in the action set to test it. Production agents already do this for file writes. |
+| R1 | ~~Validate-at-commit~~ | **retired 2026-10-23** | Merged into C6 as `checkpoint_commit`. As implemented it was R3 on a lazy check schedule, i.e. a *when-to-check* choice, not a repair. | The eager-vs-lazy hypothesis is now tested by crossing C6 levels with repairs. |
 | R2 | Silent-update | kept | Overwrite the stale span in place, no flag. Only allowed when the validity check passes. | Proposal |
 | R3 | **Replace-and-flag** | ✚ | Remove the stale value from context, insert the new one, *and* flag the change | STALE: the models tested failed even when updated evidence was retrieved. For its strongest memory framework, updated evidence appeared in 67.8% of IPA cases, yet 78.6% of answers failed despite it. So old and new coexisting is the failure mode, which Append-and-reason reproduces by construction. [2606.00408] shows masking old observations can help (capability-dependent). |
 | R4 | Append-and-reason | kept, 2 variants | Inject the new value (a) in full or (b) as a diff | The diff variant is how practitioners now resolve "modified since read" refusals |
@@ -222,7 +234,7 @@ Cancel and Avoid do not finish the task by themselves. REVISE also composes them
 | R8 | **Escalate** | ✚ | Stop and ask the user/operator (τ² user simulator, or abort with a report) | [2609.13672] treats "withhold continuation" as a first-class recovery decision, and [2609.29522] includes escalation. It is the right answer in safety-critical, irreversible regimes. |
 
 - The **baselines** from proposal §3.5 are the *fixed policies* R6-always ("always restart" is R6 with the checkpoint at t=0), R4-always, R2-always, and R5-always (REVISE-adapted). They fall out of the per-action runs with **no extra cost**.
-- The **full sweep** uses R0–R8, i.e. 9 strategies (R4 split into 2 variants in a side study only). If the budget binds, the core set is {R0, R3, R4, R5, R6, R7}, and R1/R2/R8 run only in the targeted sweeps.
+- The **full sweep** uses 8 strategies (R0, R2–R8); R2u and R4d are variants of R2 and R4. If the budget binds, the core set is {R0, R3, R4, R5, R6, R7}, and R2/R8 run only in the targeted sweeps.
 
 ---
 

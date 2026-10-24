@@ -86,6 +86,77 @@ class RewindKeepsOpening(unittest.TestCase):
         self.assertEqual([m.role for m in st.ctx.messages], ["assistant", "user"])
 
 
+class DependencyMatching(unittest.TestCase):
+    def test_field_narrowed_dependency_ignores_unread_fields(self):
+        from harness.actions import depends_on
+        from harness.proxy import StaleReport
+
+        dep = {"db:users/u1#payment_methods,reservations"}
+        self.assertFalse(depends_on(dep, StaleReport(stale={"db:users/u1": {"$.address.city"}})))
+        self.assertTrue(depends_on(dep, StaleReport(stale={"db:users/u1": {"$.payment_methods.gc_1.amount"}})))
+        self.assertTrue(depends_on(dep, StaleReport(stale={"db:users/u1": {"$.reservations[2]"}})))
+        self.assertTrue(depends_on(dep, StaleReport(stale={"db:users/u1": {"*"}})))  # resource precision
+        self.assertFalse(depends_on(dep, StaleReport(stale={"db:users/u2": {"*"}})))
+        self.assertTrue(depends_on({"db:users/u1"}, StaleReport(stale={"db:users/u1": {"$.address.city"}})))
+        self.assertTrue(depends_on({"*"}, StaleReport(stale={"policy:main": {"*"}})))
+
+    def test_recompute_drops_narration_built_on_a_dropped_result(self):
+        import copy as _copy
+
+        from harness.actions import Coordinator, SelectiveRecompute
+
+        agent, rec = _record()
+        st = _copy.deepcopy(rec.checkpoints[-1])  # booked, then "Done."
+        flight_price("F100", 999).apply(st.env)
+        report = st.proxy.check(st.all_read_sets(), "field")
+        co = Coordinator.for_action(agent, DetectionConfig(precision="field", dep_source="tool"), "R5")
+        SelectiveRecompute().apply(co, st, report)
+        self.assertFalse(any(c.name == "book_flight" for m in st.ctx.messages for c in m.tool_calls))
+        self.assertFalse(any(m.role == "assistant" and m.content.startswith("Done") for m in st.ctx.messages))
+        self.assertTrue(all(e.compensated for e in st.env.ledger.effects))
+
+
+class LazyTrigger(unittest.TestCase):
+    def test_checkpoint_commit_checks_only_before_writes(self):
+        from harness.actions import Coordinator
+        from harness.context import ToolCall
+
+        agent, rec = _record()
+        co = Coordinator.for_action(agent, DetectionConfig(trigger="checkpoint_commit", precision="field"), "R3")
+        state = __import__("copy").deepcopy(rec.checkpoints[2])
+        flight_price("F100", 999).apply(state.env)  # a read the agent made is now stale
+        read = ToolCall("c1", "get_user", {"user_id": "u1"})
+        write = ToolCall("c2", "book_flight", {"user_id": "u1", "flight_id": "F100", "payment_id": "cc_1"})
+        self.assertTrue(co.before_tool(state, read, writes=False))  # no check: the read proceeds
+        self.assertEqual(co.detections, 0)
+        self.assertFalse(co.before_tool(state, write, writes=True))  # checked, repaired, write withheld
+        self.assertEqual(co.detections, 1)
+
+
+class EmptyTurnRetry(unittest.TestCase):
+    def test_empty_turn_is_retried_with_a_nudge_that_is_not_kept(self):
+        from harness.agent import EMPTY_TURN_NUDGE
+        from harness.llm import LLMResponse, Usage
+
+        seen = []
+
+        class Flaky:
+            def complete(self, system, messages, tools, seed):
+                seen.append([m.content for m in messages])
+                text = "" if len(seen) == 1 else "How can I help?"
+                return LLMResponse(text, [], Usage(10, 0, 0, 5), "flaky")
+
+        agent = Agent(Flaky(), max_steps=1)
+        state = Agent.start(ToyAirlineEnv(), "hi")
+        agent.step(state)
+        self.assertEqual(len(seen), 2)
+        self.assertIn(EMPTY_TURN_NUDGE, seen[1])
+        self.assertNotIn(EMPTY_TURN_NUDGE, [m.content for m in state.ctx.messages])
+        self.assertEqual(state.ctx.messages[-1].content, "How can I help?")
+        self.assertEqual(state.stats["empty_turns"], 1)
+        self.assertEqual(len(state.llm_calls), 2)  # the empty attempt still counts as compute
+
+
 class Labels(unittest.TestCase):
     def test_every_toy_operator_gets_a_label(self):
         for tid, ops in OPERATORS.items():

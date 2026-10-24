@@ -41,7 +41,8 @@ class EpisodeState:
     events: list[dict[str, Any]] = field(default_factory=list)  # detection / repair log
     user_usage: Usage = field(default_factory=Usage)  # simulator tokens, kept out of agent compute
     stats: dict[str, int] = field(default_factory=lambda: {"tool_calls": 0, "invalid_calls": 0,
-                                                           "cited_present": 0, "user_turns": 0})
+                                                           "cited_present": 0, "user_turns": 0,
+                                                           "empty_turns": 0})
 
     def all_read_sets(self) -> list[ResourceVersion]:
         out = list(self.system_read_set)
@@ -57,7 +58,7 @@ class EpisodeState:
 class Hooks(Protocol):
     def before_llm(self, state: EpisodeState) -> None: ...
 
-    def before_tool(self, state: EpisodeState, call: ToolCall, irreversible: bool) -> bool: ...
+    def before_tool(self, state: EpisodeState, call: ToolCall, writes: bool) -> bool: ...
 
     def on_finish(self, state: EpisodeState) -> bool:
         """Return False to reject the model's final answer and keep going."""
@@ -68,7 +69,7 @@ class NoHooks:
     def before_llm(self, state: EpisodeState) -> None:
         pass
 
-    def before_tool(self, state: EpisodeState, call: ToolCall, irreversible: bool) -> bool:
+    def before_tool(self, state: EpisodeState, call: ToolCall, writes: bool) -> bool:
         return True
 
     def on_finish(self, state: EpisodeState) -> bool:
@@ -81,10 +82,33 @@ class UserChannel(Protocol):
         ...
 
 
+# Sent (but not kept in context) when a turn has neither text nor a tool call. Qwen3.5 sometimes ends
+# its turn inside the thinking block ("Let me inform the user...") with finish_reason=stop; passing
+# that empty turn on makes the τ² user simulator answer in the agent's voice.
+EMPTY_TURN_NUDGE = "Your last turn ended without a message to the user or a tool call. Reply to the user now, or call a tool."
+
+
 class Agent:
-    def __init__(self, llm: LLMClient, max_steps: int = 30, seed: int = 0, user: UserChannel | None = None) -> None:
+    def __init__(self, llm: LLMClient, max_steps: int = 30, seed: int = 0, user: UserChannel | None = None,
+                 empty_retries: int = 2) -> None:
         self.llm, self.max_steps, self.seed, self.user = llm, max_steps, seed, user
+        self.empty_retries = empty_retries
         self._call_ids = 0
+
+    def _complete(self, state: EpisodeState) -> tuple[Any, list[int]]:
+        """One agent turn. Every attempt is a real call and is recorded as compute."""
+        ids = []
+        messages = state.ctx.messages
+        for attempt in range(1 + self.empty_retries):
+            resp = self.llm.complete(state.system, messages, state.tool_schemas, seed=self.seed + attempt)
+            self._call_ids += 1
+            ids.append(self._call_ids)
+            state.llm_calls.append(CallRecord(self._call_ids, state.branch, state.step, resp.usage))
+            if resp.tool_calls or (resp.text or "").strip():
+                break
+            state.stats["empty_turns"] += 1
+            messages = state.ctx.messages + [Message("system", EMPTY_TURN_NUDGE, step=state.step)]
+        return resp, ids
 
     @staticmethod
     def start(env: Environment, instruction: str, branch: str = "main") -> EpisodeState:
@@ -100,13 +124,11 @@ class Agent:
         hooks.before_llm(state)
         if state.done:
             return
-        resp = self.llm.complete(state.system, state.ctx.messages, state.tool_schemas, seed=self.seed)
-        self._call_ids += 1
-        state.llm_calls.append(CallRecord(self._call_ids, state.branch, state.step, resp.usage))
+        resp, call_ids = self._complete(state)
         state.step += 1
         state.env.step = state.step
         state.ctx.add(Message("assistant", resp.text, list(resp.tool_calls), step=state.step,
-                              meta={"llm_call": self._call_ids}))
+                              meta={"llm_call": call_ids[-1], "llm_calls": call_ids}))
         if not resp.tool_calls:
             if self.user is not None:
                 reply, usage = self.user.respond(state)
@@ -128,8 +150,8 @@ class Agent:
                                       tool_call_id=call.id, obs_id=state.proxy.new_obs_id(), step=state.step))
                 continue
             spec = state.env.tool(call.name)
-            irreversible = spec is not None and spec.reversibility != READ_ONLY
-            if not hooks.before_tool(state, call, irreversible):
+            writes = spec is not None and spec.reversibility != READ_ONLY
+            if not hooks.before_tool(state, call, writes):
                 # A repair ran. This call and the rest of the turn were decided on stale
                 # context, so all of them are withheld (Layer A: Avoid).
                 if not state.done:

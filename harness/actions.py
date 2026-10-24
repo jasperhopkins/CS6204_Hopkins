@@ -24,11 +24,12 @@ from harness.proxy import Predicate, StaleReport
 
 FLAG = "[SUPERSEDES EARLIER VALUE]"
 
-TRIGGERS = ("push", "checkpoint_tool", "checkpoint_irreversible", "checkpoint_end", "periodic")
+# checkpoint_commit is lazy validation: check only before a write (any non-read-only tool) and at task end.
+TRIGGERS = ("push", "checkpoint_tool", "checkpoint_commit", "checkpoint_end", "periodic")
 DEP_SOURCES = ("conservative", "tool", "model")
-REPAIRS = ("R0", "R1", "R2", "R2u", "R3", "R4", "R4d", "R5", "R6", "R7", "R8")
+REPAIRS = ("R0", "R2", "R2u", "R3", "R4", "R4d", "R5", "R6", "R7", "R8")
 REPAIR_NAMES = {
-    "R0": "Ignore", "R1": "Validate-at-commit", "R2": "Silent-update (gated)", "R2u": "Silent-update (ungated)",
+    "R0": "Ignore", "R2": "Silent-update (gated)", "R2u": "Silent-update (ungated)",
     "R3": "Replace-and-flag", "R4": "Append-and-reason (full)", "R4d": "Append-and-reason (diff)",
     "R5": "Selective recompute", "R6": "Rewind", "R7": "Fork", "R8": "Escalate",
 }
@@ -142,6 +143,31 @@ def message_deps(state: EpisodeState, a_idx: int, source: str) -> set[str]:
     return keys
 
 
+def depends_on(deps: set[str], report: StaleReport) -> bool:
+    """Whether a dependency set intersects what the report found stale.
+
+    A dependency is a resource key, optionally narrowed to top-level fields as
+    ``key#field1,field2`` (tool-declared reads). A narrowed dependency only hits
+    when a changed path lies under one of its fields, so at field precision a
+    change to a field the tool never reads (a user's address, for a booking) is
+    not a dependency. ``*`` on either side means unknown, which always hits.
+    """
+    if "*" in deps:
+        return True
+    for d in deps:
+        key, _, fields = d.partition("#")
+        changed = report.stale.get(key)
+        if changed is None:
+            continue
+        if not fields or "*" in changed:
+            return True
+        for f in fields.split(","):
+            base = f"$.{f}"
+            if any(p == base or p.startswith((base + ".", base + "[")) for p in changed):
+                return True
+    return False
+
+
 def compensate_messages(state: EpisodeState, removed: list[Message]) -> int:
     """Undo live effects produced by removed tool results (Saga-style compensation)."""
     n = 0
@@ -166,7 +192,7 @@ def _effect_keys(e) -> list[str]:
 
 
 def discard_calls(state: EpisodeState, removed: list[Message]) -> None:
-    ids = {m.meta.get("llm_call") for m in removed if m.meta.get("llm_call")}
+    ids = {i for m in removed for i in (m.meta.get("llm_calls") or [m.meta.get("llm_call")]) if i}
     for c in state.llm_calls:
         if c.call_id in ids:
             c.discarded = True
@@ -259,12 +285,21 @@ class SelectiveRecompute(Repair):
                 state.ctx.messages[i] = fresh
         msgs = state.ctx.messages
         drop: set[int] = set()
+        # Agent turns after a dropped tool result (until the user speaks again) were built on that
+        # result, e.g. "your booking is confirmed". Keeping them would let the agent believe dropped
+        # work is done, so they go too.
+        tainted = False
         for a in range(first + 1, len(msgs)):
-            deps = message_deps(state, a, co.cfg.dep_source)
-            if msgs[a].role == "assistant" and ("*" in deps or deps & report.keys):
+            m = msgs[a]
+            if m.role == "user":
+                tainted = False
+            if m.role != "assistant" or a in drop:
+                continue
+            if tainted or depends_on(message_deps(state, a, co.cfg.dep_source), report):
                 drop.add(a)
-                ids = {c.id for c in msgs[a].tool_calls}
+                ids = {c.id for c in m.tool_calls}
                 drop |= {j for j in range(a + 1, len(msgs)) if msgs[j].tool_call_id in ids}
+                tainted = tainted or bool(ids)
         removed = [msgs[j] for j in sorted(drop)]
         compensate_messages(state, removed)
         discard_calls(state, removed)
@@ -356,7 +391,6 @@ class Fork(Repair):
 def make_repair(code: str, validator=None) -> Repair:
     return {
         "R0": lambda: Ignore(),
-        "R1": lambda: ReplaceInPlace(flag=True, gated=False),  # repair applied at the lazy commit point
         "R2": lambda: ReplaceInPlace(flag=False, gated=True),
         "R2u": lambda: ReplaceInPlace(flag=False, gated=False),
         "R3": lambda: ReplaceInPlace(flag=True, gated=False),
@@ -378,7 +412,6 @@ class Coordinator:
     agent: Agent
     cfg: DetectionConfig
     repair: Repair
-    lazy: bool = False  # R1: check only before irreversible effects and at task end
     forked: EpisodeState | None = None
     fork_point: int = 0
     repair_after_fork: Repair | None = None
@@ -390,7 +423,7 @@ class Coordinator:
 
     @classmethod
     def for_action(cls, agent: Agent, cfg: DetectionConfig, code: str, validator=None) -> "Coordinator":
-        return cls(agent, cfg, make_repair(code, validator), lazy=(code == "R1"))
+        return cls(agent, cfg, make_repair(code, validator))
 
     @property
     def active_repair(self) -> Repair:
@@ -427,15 +460,12 @@ class Coordinator:
                 continue
             effectful = any(msgs[j].meta.get("effect") for j in range(a + 1, len(msgs))
                             if msgs[j].tool_call_id in {c.id for c in m.tool_calls})
-            deps = message_deps(state, a, self.cfg.dep_source)
-            if effectful and ("*" in deps or deps & report.keys):
+            if effectful and depends_on(message_deps(state, a, self.cfg.dep_source), report):
                 return False
         return True
 
     # ----- hooks -----
     def before_llm(self, state: EpisodeState) -> None:
-        if self.lazy:
-            return
         if self.cfg.trigger == "push":
             keys = state.proxy.drain_notifications()
             if keys:
@@ -443,9 +473,8 @@ class Coordinator:
         elif self.cfg.trigger == "periodic" and state.step > 0 and state.step % self.cfg.period == 0:
             self._detect_and_repair(state)
 
-    def before_tool(self, state: EpisodeState, call: ToolCall, irreversible: bool) -> bool:
-        fire = (self.lazy and irreversible) or (not self.lazy and (
-            self.cfg.trigger == "checkpoint_tool" or (self.cfg.trigger == "checkpoint_irreversible" and irreversible)))
+    def before_tool(self, state: EpisodeState, call: ToolCall, writes: bool) -> bool:
+        fire = self.cfg.trigger == "checkpoint_tool" or (self.cfg.trigger == "checkpoint_commit" and writes)
         if fire and self._detect_and_repair(state):
             # Fork's original branch bets the change is benign and proceeds; every other
             # repair withholds the pending call (Layer A).
@@ -453,7 +482,7 @@ class Coordinator:
         return True
 
     def on_finish(self, state: EpisodeState) -> bool:
-        if (self.lazy or self.cfg.trigger in ("checkpoint_end", "checkpoint_tool", "checkpoint_irreversible")) \
+        if self.cfg.trigger in ("checkpoint_end", "checkpoint_tool", "checkpoint_commit") \
                 and not state.done and self._detect_and_repair(state):
             return state.done  # Escalate ends the episode; other repairs continue it
         if self.forked is not None and isinstance(self.repair, Fork):

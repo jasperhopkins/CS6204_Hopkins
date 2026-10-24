@@ -32,7 +32,7 @@ FACTORS: dict[str, list[str]] = {
     "C2_relevance": ["benign", "value_changing", "plan_invalidating", "safety_violating"],
     "C3_timing": ["pending", "committed"],  # "in_flight" is systems-family only
     "C4_reversibility": ["read_only", "compensable", "irreversible"],
-    "C6_trigger": ["push", "checkpoint_tool", "periodic"],
+    "C6_trigger": ["push", "checkpoint_tool", "checkpoint_commit"],  # eager → lazy validation
     "C7_precision": ["resource", "field", "predicate"],
     "C8_dep_source": ["conservative", "tool", "model"],
     "C9_compaction": ["none", "compacted"],

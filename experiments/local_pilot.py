@@ -12,7 +12,7 @@ the laptop awake and logs to a file. Stages, in order:
   l0          smoke: toy + τ² tasks, all 11 actions, small agent model
   fidelity_small / fidelity_large   replay fidelity at temperature 0
   l1_small / l1_large               τ² behavioral pilot (6 core actions, 2 seeds)
-  l2_small    coding probe (E1 token profile)
+  l2_small    coding probe (E1 token profile); retired 2026-10-23, no longer scheduled
   summarize   §9A.4 gates, token profile, cost model re-run -> report.md
 
 Fault tolerance:
@@ -72,9 +72,11 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_TAU2 = False
 
-ALL_ACTIONS = ("R0", "R1", "R2", "R2u", "R3", "R4", "R4d", "R5", "R6", "R7", "R8")
+ALL_ACTIONS = ("R0", "R2", "R2u", "R3", "R4", "R4d", "R5", "R6", "R7", "R8")
 CORE_ACTIONS = ("R0", "R3", "R4", "R5", "R6", "R7")
-STAGES = ("preflight", "setup", "download", "select", "l3", "l0", "fidelity_small", "l1_small", "l2_small",
+# l2_small (the coding probe) is no longer scheduled: the coding environment was dropped from the study
+# on 2026-10-23. Its stage method is kept so older run directories still summarise.
+STAGES = ("preflight", "setup", "download", "select", "l3", "l0", "fidelity_small", "l1_small",
           "l1_large", "fidelity_large", "summarize")
 CRITICAL = {"preflight", "setup", "download", "select"}
 RUNTIME_SPECS = {"sglang": os.environ.get("AGOS_SGLANG_SPEC", "sglang==0.5.21"),
@@ -185,7 +187,7 @@ class Pilot:
         d.mkdir(parents=True, exist_ok=True)
         doc = {"key": key, "system_tail": st.system[-500:], "events": st.events,
                "messages": [{"role": m.role, "content": m.content[:4000], "obs": m.obs_id, "step": m.step,
-                             "meta": {k: v for k, v in m.meta.items() if k != "llm_call"},
+                             "meta": {k: v for k, v in m.meta.items() if k not in ("llm_call", "llm_calls")},
                              "calls": [{"name": c.name, "args": c.args, "cited": c.cited_obs, "error": c.error}
                                        for c in m.tool_calls]} for m in st.ctx.messages],
                "ledger": [vars(e) for e in st.env.ledger.effects]}

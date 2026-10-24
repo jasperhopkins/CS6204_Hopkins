@@ -113,6 +113,59 @@ class ProgressTracking(unittest.TestCase):
         self.assertFalse(p.stalled(0))
 
 
+class KillStale(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.pid_file = Path(tempfile.mkdtemp()) / "server.pid"
+
+    def _sleeper(self) -> subprocess.Popen:
+        return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+
+    def test_kills_recorded_server(self):
+        from serving.runtimes import kill_stale, write_pid_file
+
+        proc = self._sleeper()
+        write_pid_file(self.pid_file, proc.pid)
+        self.assertTrue(kill_stale(self.pid_file))
+        self.assertIsNotNone(proc.wait(timeout=10))
+        self.assertFalse(self.pid_file.exists())
+
+    def test_dead_pid_reports_nothing_killed(self):
+        from serving.runtimes import kill_stale, write_pid_file
+
+        proc = self._sleeper()
+        write_pid_file(self.pid_file, proc.pid)
+        proc.kill()
+        proc.wait()
+        self.assertFalse(kill_stale(self.pid_file))
+        self.assertFalse(self.pid_file.exists())
+
+    def test_reused_pid_is_left_alone(self):
+        from serving.runtimes import kill_stale
+
+        proc = self._sleeper()
+        try:
+            self.pid_file.write_text(f"{proc.pid} 1")  # same PID, different start time
+            self.assertFalse(kill_stale(self.pid_file))
+            self.assertIsNone(proc.poll())
+        finally:
+            proc.kill()
+            proc.wait()
+
+    def test_legacy_pid_file_outside_repo_is_left_alone(self):
+        from serving.runtimes import kill_stale
+
+        proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        try:
+            self.pid_file.write_text(str(proc.pid))
+            self.assertFalse(kill_stale(self.pid_file))
+            self.assertIsNone(proc.poll())
+        finally:
+            proc.kill()
+            proc.wait()
+
+
 class Coding(unittest.TestCase):
     def test_tasks_start_failing_and_rename_is_visible_at_field_precision(self):
         task = coding_env.TASKS["C1_scores"]
@@ -179,6 +232,48 @@ class Tau2Adapter(unittest.TestCase):
             self.assertEqual(env.state_digest(), before)
             return
         self.skipTest("no compensable gold write succeeded")
+
+    def test_compensation_keeps_a_later_external_change(self):
+        """Committed timing: effect, then an external write to the same user, then undo + redo.
+        The result must equal gold followed by the external write."""
+        for task in self.tasks[:10]:
+            uid = t2.task_user(task)
+            if not uid:
+                continue
+            m = t2.user_address_change(uid)
+            gold = t2.Tau2Env(task)
+            t2.run_gold(gold)
+            m.apply(gold)
+            env = t2.Tau2Env(task)
+            for tool, args in t2.gold_actions(task):
+                env.call(tool, args)
+            effects = list(env.ledger.effects)
+            if not effects or any(e.reversibility != "compensable" for e in effects):
+                continue  # an irreversible effect (cancel) cannot be undone, so undo + redo cannot match gold
+            m.apply(env)
+            for e in reversed(effects):
+                env.compensate(e)
+            for e in effects:
+                env.call(e.tool, e.args)
+            self.assertEqual(env.db.users[uid].address.city, "Springfield", task.id)
+            self.assertEqual(env.state_digest(), gold.state_digest(), task.id)
+
+    def test_write_tools_do_not_depend_on_user_address(self):
+        from harness.actions import depends_on
+        from harness.proxy import StaleReport
+
+        task = self.tasks[0]
+        env = t2.Tau2Env(task)
+        uid = t2.task_user(task)
+        address = StaleReport(stale={f"db:users/{uid}": {"$.address.city"}})
+        balance = StaleReport(stale={f"db:users/{uid}": {"$.payment_methods.x.amount"}})
+        for tool, args in t2.gold_actions(task):
+            spec = env.tool(tool)
+            if spec.reversibility == "read_only" or "user_id" not in args:
+                continue
+            deps = set(spec.declared_reads(args))
+            self.assertFalse(depends_on(deps, address), tool)
+            self.assertTrue(depends_on(deps, balance), tool)
 
     def test_address_change_is_benign_but_visible_at_field_precision(self):
         task = self.tasks[0]

@@ -183,22 +183,67 @@ def http_post(url: str, payload: dict | None = None, timeout: float = 30.0) -> i
         return 0
 
 
-def kill_stale(pid_file: Path) -> bool:
-    """Kill a server left behind by a previous, hard-killed orchestrator (its own process group)."""
+def _proc_start(pid: int) -> str | None:
+    """Kernel start time of ``pid`` (clock ticks since boot), or None if it is gone."""
     try:
-        pid = int(pid_file.read_text().strip())
-    except (OSError, ValueError):
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return stat.rsplit(")", 1)[1].split()[19]  # field 22; comm may contain spaces
+
+
+def write_pid_file(pid_file: Path, pid: int) -> None:
+    """Record ``pid`` with its start time so a reused PID is never mistaken for our server."""
+    pid_file.write_text(f"{pid} {_proc_start(pid) or ''}".strip())
+
+
+def _is_our_server(pid: int, start: str | None) -> bool:
+    try:
+        if os.getpgid(pid) != pid:  # servers are launched as their own group leader
+            return False
+    except ProcessLookupError:
+        return False
+    if start is not None:
+        return _proc_start(pid) == start
+    # Legacy pid file (PID only): require the command line to point into this repo.
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return False
+    return str(REPO) in cmdline
+
+
+def kill_stale(pid_file: Path) -> bool:
+    """Kill a server left behind by a previous, hard-killed orchestrator (its own process group).
+
+    Returns True only if such a server was still running and was signalled."""
+    try:
+        fields = pid_file.read_text().split()
+        pid, start = int(fields[0]), (fields[1] if len(fields) > 1 else None)
+    except (OSError, ValueError, IndexError):
+        return False
+    pid_file.unlink(missing_ok=True)
+    if not _is_our_server(pid, start):
         return False
     try:
         os.killpg(pid, signal.SIGTERM)
         for _ in range(60):
             time.sleep(1)
             os.killpg(pid, 0)
-        os.killpg(pid, signal.SIGKILL)
+            if _is_zombie(pid):  # exited, just not reaped yet
+                break
+        else:
+            os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
-    pid_file.unlink(missing_ok=True)
     return True
+
+
+def _is_zombie(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except OSError:
+        return True
 
 
 def port_free(port: int) -> bool:
@@ -256,7 +301,7 @@ class Server:
         logf.flush()
         self.proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env, cwd=str(REPO),
                                      start_new_session=True)
-        (self.log_dir / "server.pid").write_text(str(self.proc.pid))
+        write_pid_file(self.log_dir / "server.pid", self.proc.pid)
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.proc.poll() is not None:

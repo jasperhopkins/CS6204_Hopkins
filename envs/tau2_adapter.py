@@ -64,6 +64,7 @@ REVERSIBILITY = {
     "send_certificate": IRREVERSIBLE,
 }
 GREETING = "Hi! How can I help you today?"
+_MISSING = object()
 _TABLES = ("users", "reservations", "flights")
 _MODELS: dict[str, Any] = {}
 _PRISTINE: dict[str, Any] = {}
@@ -92,6 +93,7 @@ class Tau2Env(Environment):
         self.policy_suffix = ""  # policy mutations append clauses here
         self.tool_aliases: dict[str, str] = {}  # registry mutations: new name -> canonical name
         self.pre_images: dict[str, dict[tuple[str, str], Any]] = {}
+        self.post_images: dict[str, dict[tuple[str, str], Any]] = {}  # entity dumps right after each effect
         self._next_effect = 1
 
     # ------------------------------------------------------------------ lazy DB
@@ -220,15 +222,19 @@ class Tau2Env(Environment):
         return text, [self._rec("policy:main"), self._rec("registry:tools")]
 
     def _declared(self, name: str):
+        # τ²'s airline tools read only a user's payment methods (balances) and reservation list,
+        # never the profile (name, address, email), so user dependencies are narrowed to those fields.
+        user_fields = "#payment_methods,reservations"
+
         def reads(a: dict) -> list[str]:
             keys = ["policy:main"]
             if "user_id" in a:
-                keys.append(f"db:users/{a['user_id']}")
+                keys.append(f"db:users/{a['user_id']}{user_fields}")
             if "reservation_id" in a:
                 keys.append(f"db:reservations/{a['reservation_id']}")
                 r = self.db.reservations.get(a["reservation_id"])
                 if r is not None:
-                    keys.append(f"db:users/{r.user_id}")
+                    keys.append(f"db:users/{r.user_id}{user_fields}")
                     keys += [f"db:flights/{f.flight_number}/{f.date}" for f in r.flights]
             for f in a.get("flights") or []:
                 if isinstance(f, dict) and "flight_number" in f:
@@ -319,6 +325,9 @@ class Tau2Env(Environment):
                        self.step, self.branch, writes=writes)
             self._next_effect += 1
             self.pre_images[e.effect_id] = pre
+            self.post_images[e.effect_id] = {
+                (table, ident): (None if (ent := getattr(self.db, table).get(ident)) is None else ent.model_dump())
+                for table, ident in pre}
             self.ledger.record(e)
             out.effect, out.writes = e, writes
         return out
@@ -327,16 +336,41 @@ class Tau2Env(Environment):
         if effect.compensated or effect.reversibility == IRREVERSIBLE:
             self.ledger.mark_compensated(effect.effect_id)  # records the failure for irreversible effects
             return False
-        for (table, ident), dump in self.pre_images.get(effect.effect_id, {}).items():
+        # Undo only what the effect itself changed (pre-image vs post-image), so a write that landed
+        # on the same record after the effect, such as an external mutation, survives compensation.
+        post = getattr(self, "post_images", {}).get(effect.effect_id)  # absent in older recordings
+        for (table, ident), before in self.pre_images.get(effect.effect_id, {}).items():
             tab = getattr(self.db, table)
-            if dump is None:
-                tab.pop(ident, None)
+            after = post.get((table, ident), _MISSING) if post is not None else _MISSING
+            cur = tab.get(ident)
+            if before is None:
+                tab.pop(ident, None)  # created by the effect
+            elif after is _MISSING or after is None or cur is None:
+                tab[ident] = _MODELS[table].model_validate(before)  # deleted by it, or no post-image
             else:
+                dump = cur.model_dump()
+                _revert(dump, before, after)
                 tab[ident] = _MODELS[table].model_validate(dump)
         return self.ledger.mark_compensated(effect.effect_id)
 
     def state_digest(self) -> Any:
         return self.db.get_hash()
+
+
+def _revert(cur: dict, before: dict, after: dict) -> None:
+    """Set every field that differs between ``before`` and ``after`` back to ``before`` in ``cur``.
+
+    Nested dicts are walked; anything else (lists, scalars) is restored whole."""
+    for k in before.keys() | after.keys():
+        b, a = before.get(k, _MISSING), after.get(k, _MISSING)
+        if b == a:
+            continue
+        if isinstance(b, dict) and isinstance(a, dict) and isinstance(cur.get(k), dict):
+            _revert(cur[k], b, a)
+        elif b is _MISSING:
+            cur.pop(k, None)
+        else:
+            cur[k] = copy.deepcopy(b)
 
 
 # ============================================================================ user simulator

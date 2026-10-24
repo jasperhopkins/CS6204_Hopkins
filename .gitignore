@@ -4,3 +4,9 @@ __pycache__/
 .venv/
 .venv-*/
 .deps/
+# LaTeX build outputs (rebuild: cd report && tectonic main.tex)
+report/*.pdf
+report/*.log
+report/*.blg
+report/*.aux
+report/*.bbl
