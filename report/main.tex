@@ -82,7 +82,7 @@ a revision, using an explicit dependency graph, and makes 31--44\% fewer model c
 (41--56\% fewer than restarting). Our
 ``selective recompute'' adapts this idea to agents whose dependencies must be inferred. AgentRewind~\citep{agentrewind}
 rewinds context and workspace together but cannot undo outside effects. Zhang and Liu~\citep{recoverability} argue that
-recovery, including stopping to ask for help, should be an explicit decision.
+recovery, including withholding automatic continuation, should be an explicit decision.
 
 \paragraph{When a change is worth reacting to.}
 Zheng et al.~\citep{staleunsafe} find that guards blocking any action whose inputs changed blocked 92--95\% of
@@ -103,7 +103,7 @@ ACRFence~\citep{acrfence} shows restoring a checkpoint can duplicate payments; w
 from Xu et al.~\citep{caplease} for our risk score. Speculative execution for agent workflows~\citep{specexec}
 starts work before its inputs are confirmed, holds side effects behind a commit point and discards wrong guesses,
 deciding by expected cost. Our Fork applies this existing mechanism to recovery; we do not claim it as new. We build on $\tau^2$-bench~\citep{tau2}, where an agent
-serves a simulated airline customer and is graded on the database's final state. To our knowledge, no prior work
+serves a simulated airline customer and is graded mainly on the database's final state. To our knowledge, no prior work
 compares a broad set of recovery strategies across controlled situations, under explicit operator priorities, and
 tests on held-out situations whether the best choice depends on the situation.
 
