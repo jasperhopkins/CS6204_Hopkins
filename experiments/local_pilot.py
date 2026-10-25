@@ -12,6 +12,7 @@ the laptop awake and logs to a file. Stages, in order:
   l0          smoke: toy + τ² tasks, all 11 actions, small agent model
   fidelity_small / fidelity_large   replay fidelity at temperature 0
   l1_small / l1_large               τ² behavioral pilot (6 core actions, 2 seeds)
+  l1x_large   extension on the 9B's L1 recordings: R2/R4d/R8, C6 triggers and C7 precisions (l1x_cells)
   l2_small    coding probe (E1 token profile); retired 2026-10-23, no longer scheduled
   summarize   §9A.4 gates, token profile, cost model re-run -> report.md
 
@@ -77,7 +78,7 @@ CORE_ACTIONS = ("R0", "R3", "R4", "R5", "R6", "R7")
 # l2_small (the coding probe) is no longer scheduled: the coding environment was dropped from the study
 # on 2026-10-23. Its stage method is kept so older run directories still summarise.
 STAGES = ("preflight", "setup", "download", "select", "l3", "l0", "fidelity_small", "l1_small",
-          "l1_large", "fidelity_large", "summarize")
+          "l1_large", "fidelity_large", "l1x_large", "summarize")
 CRITICAL = {"preflight", "setup", "download", "select"}
 RUNTIME_SPECS = {"sglang": os.environ.get("AGOS_SGLANG_SPEC", "sglang==0.5.21"),
                  "vllm": os.environ.get("AGOS_VLLM_SPEC", "vllm==0.31.0")}
@@ -86,6 +87,22 @@ CUDA_TOOLCHAIN = ["nvidia-cuda-nvcc==13.4.92", "nvidia-cuda-crt==13.4.92", "nvid
 # τ² tasks for L0/L1: tasks whose gold plan writes, so committed timing is feasible (sorted ids)
 L1_CONFIGS = [("benign", "pending"), ("benign", "committed"), ("invalid", "pending"), ("invalid", "committed")]
 L0_CONFIGS = [("benign", "pending"), ("invalid", "pending")]
+# Default detection settings for L1 (C6 trigger, C7 precision); C8 is always "tool".
+DEFAULT_DETECTION = ("checkpoint_tool", "field")
+
+
+def l1x_cells() -> list[tuple[str, str, str, str, str]]:
+    """Extension of L1 (2026-10-24), branched from the L1 recordings: (kind, timing, action, trigger, precision).
+    - silent update, escalation and diff-only append (R2, R8, R4d) in all four situations, default detection;
+    - C7: whole-record and oracle-predicate checks for R3/R5 on the pending situations (RQ2: effort spent on
+      harmless changes);
+    - C6: push and lazy (checkpoint_commit) triggers for R3/R5 in all four situations."""
+    trig, prec = DEFAULT_DETECTION
+    cells = [(k, t, a, trig, prec) for k, t in L1_CONFIGS for a in ("R2", "R4d", "R8")]
+    cells += [(k, "pending", a, trig, p) for k in ("benign", "invalid") for a in ("R3", "R5")
+              for p in ("resource", "predicate")]
+    cells += [(k, t, a, tr, prec) for k, t in L1_CONFIGS for a in ("R3", "R5") for tr in ("push", "checkpoint_commit")]
+    return cells
 
 
 class StageFailed(RuntimeError):
@@ -570,7 +587,15 @@ class Pilot:
         return rec
 
     def run_block(self, block: str, env_kind: str, role: str, n_tasks: int, configs: list[tuple[str, str]],
-                  actions: tuple[str, ...], seeds: int, temperature: float = 0.7) -> dict:
+                  actions: tuple[str, ...], seeds: int, temperature: float = 0.7, rec_block: str | None = None,
+                  cells: list[tuple[str, str, str, str, str]] | None = None, solved_first: bool = False) -> dict:
+        """Record baselines, then run every arm. ``cells`` (kind, timing, action, trigger, precision) replaces
+        configs x actions at default detection; ``rec_block`` reuses another block's recordings (same prefixes,
+        so arms stay paired across blocks); ``solved_first`` runs arms from recordings that solved their task
+        unperturbed first, so a run cut short still has the arms the analysis keeps."""
+        rec_block = rec_block or block
+        if cells is None:
+            cells = [(k, t, a, *DEFAULT_DETECTION) for k, t in configs for a in actions]
         spec_model = self.ensure_model(role)
         model_key = spec_model.key
         specs = self._block_specs(env_kind, n_tasks)
@@ -582,7 +607,7 @@ class Pilot:
         recs: dict[tuple[str, int], Recording] = {}
         jobs = [(s, seed) for s in specs for seed in range(seeds)]
         with ThreadPoolExecutor(self.args.workers) as ex:
-            futs = {ex.submit(self._record, block, env_kind, s, model_key, seed, temperature, user_client):
+            futs = {ex.submit(self._record, rec_block, env_kind, s, model_key, seed, temperature, user_client):
                     (s["task_id"], seed) for s, seed in jobs}
             for f in as_completed(futs):
                 k = futs[f]
@@ -603,29 +628,32 @@ class Pilot:
                 rec = recs.get((s["task_id"], seed))
                 if rec is None:
                     continue
-                for kind, timing in configs:
+                for kind, timing, action, trigger, precision in cells:
                     pair = s.get(f"{kind}@{timing}", s.get(kind))
                     if pair is None:
                         no_situation += 1
                         continue
                     mut, lab = pair
                     k = injection_step(rec, mut, timing)
-                    for action in actions:
-                        key = f"{block}|{model_key}|{s['task_id']}|{seed}|{kind}-{timing}|{mut.op}|{action}"
-                        if key in done:
-                            continue
-                        arm_jobs.append((key, s, seed, rec, kind, timing, mut, lab, k, action))
+                    key = f"{block}|{model_key}|{s['task_id']}|{seed}|{kind}-{timing}|{mut.op}|{action}"
+                    if (trigger, precision) != DEFAULT_DETECTION:  # default keys unchanged, so old runs resume
+                        key += f"|{trigger}|{precision}"
+                    if key in done:
+                        continue
+                    arm_jobs.append((key, s, seed, rec, kind, timing, mut, lab, k, action, trigger, precision))
+        if solved_first:
+            arm_jobs.sort(key=lambda j: j[3].final.env.state_digest() != j[1].get("gold_digest"))
 
         def run_arm(job):
-            key, s, seed, rec, kind, timing, mut, lab, k, action = job
+            key, s, seed, rec, kind, timing, mut, lab, k, action, trigger, precision = job
             gold = s.get("gold_digest")
             base = {"key": key, "block": block, "env": env_kind, "model": model_key, "task": s["task_id"],
                     "seed": seed, "config_id": f"{kind}-{timing}", "action": action, "mutation": mut.describe(),
                     # did the unperturbed recording solve the task? (None: unknown for this environment)
                     "baseline_success": None if gold is None else rec.final.env.state_digest() == gold,
                     "C1_locality": mut.locality, "C2_relevance": lab.level, "C3_timing": timing,
-                    "C4_reversibility": s["reversibility"], "C6_trigger": "checkpoint_tool",
-                    "C7_precision": "field", "C8_dep_source": "tool", "C9_compaction": "none"}
+                    "C4_reversibility": s["reversibility"], "C6_trigger": trigger,
+                    "C7_precision": precision, "C8_dep_source": "tool", "C9_compaction": "none"}
             if k is None:
                 return {**base, "status": "infeasible_timing"}
             t0 = time.time()
@@ -634,7 +662,7 @@ class Pilot:
                 agent = self._agent(temperature, seed)
                 if env_kind == "tau2":
                     agent.user = t2.Tau2User(user_client, s["task"])
-                cfg = DetectionConfig(trigger="checkpoint_tool", precision="field", dep_source="tool",
+                cfg = DetectionConfig(trigger=trigger, precision=precision, dep_source="tool",
                                       predicate=lambda *_a, r=lab.relevant: r)
                 return branch(agent, rec, k, mut, action, cfg)
 
@@ -696,6 +724,12 @@ class Pilot:
             return {"skipped": True}
         return self.run_block("l1", "tau2", "agent-large", self.args.l1_tasks, L1_CONFIGS, CORE_ACTIONS,
                               self.args.l1_large_seeds)
+
+    def stage_l1x_large(self) -> dict:
+        if self.args.skip_large or not self.state["models"].get("agent-large"):
+            return {"skipped": True}
+        return self.run_block("l1x", "tau2", "agent-large", self.args.l1_tasks, [], (), self.args.l1_large_seeds,
+                              rec_block="l1", cells=l1x_cells(), solved_first=True)
 
     def stage_l2_small(self) -> dict:
         return self.run_block("l2", "coding", "agent-small", 5, L0_CONFIGS, CORE_ACTIONS, 1)
@@ -767,8 +801,8 @@ class Pilot:
     def stage_summarize(self) -> dict:
         from experiments import cost_model
 
-        rows = {b: self._rows(b) for b in ("l0_toy", "l0_tau2", "l1", "l2")}
-        tau2_ok = [r for b in ("l0_tau2", "l1") for r in rows[b] if r.get("status") == "ok"]
+        rows = {b: self._rows(b) for b in ("l0_toy", "l0_tau2", "l1", "l1x", "l2")}
+        tau2_ok = [r for b in ("l0_tau2", "l1", "l1x") for r in rows[b] if r.get("status") == "ok"]
         all_ok = [r for b in rows for r in rows[b] if r.get("status") == "ok"]
         all_rows = [r for b in rows for r in rows[b] if "status" in r and r.get("phase") != "baseline"]
         calls = sum(r.get("n_tool_calls", 0) for r in all_ok)

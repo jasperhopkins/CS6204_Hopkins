@@ -197,6 +197,16 @@ class Coding(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_TAU2, "tau2 not installed in this interpreter")
+class ExtensionCells(unittest.TestCase):
+    def test_l1x_cells_are_distinct_and_never_repeat_an_l1_arm(self):
+        from experiments.local_pilot import CORE_ACTIONS, DEFAULT_DETECTION, L1_CONFIGS, l1x_cells
+        cells = l1x_cells()
+        self.assertEqual(len(cells), len(set(cells)))
+        l1 = {(k, t, a, *DEFAULT_DETECTION) for k, t in L1_CONFIGS for a in CORE_ACTIONS}
+        self.assertFalse(l1 & set(cells))
+        self.assertEqual(len(cells), 36)
+
+
 class Tau2Adapter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
