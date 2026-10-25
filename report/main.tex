@@ -233,9 +233,9 @@ pilot; the core strategies plus silent update (R2), escalation (R8), and a varia
 the changed fields (R4d). The main experiment uses 24 situations out of the
 3,888 combinations of C1--C4 and C6--C9. They form a \emph{D-optimal main-effects design}: the 24 combinations from which each
 variable's separate effect can be estimated most precisely, assuming effects add up. A search picks the rows of the
-design matrix $X$ (one row per situation, one column per variable level) that maximise $\det(X^\top X)$. No perfectly
+design matrix $X$ (one row per situation; per variable, one $\pm1$/0 column for each level but the last) that maximise $\det(X^\top X)$. No perfectly
 balanced 24-row design exists, since balancing pairs of three-level variables needs a multiple of 9 rows; ours
-reaches 57\% of that ideal's efficiency, every level appears at least seven-eighths as often as balance requires, and
+reaches 95\% of the efficiency such a design would have, every level appears at least seven-eighths as often as balance requires, and
 no two variables correlate by more than 0.24. It cannot estimate interactions, which the regime map does not need.
 Because the design estimates the effects of when to check (C6) and how precisely (C7) only averaged over the
 other variables, we add two one-variable sweeps of C6 and C7 for Replace and flag and Selective recompute, with
