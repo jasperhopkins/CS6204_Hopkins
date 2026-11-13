@@ -41,10 +41,10 @@ tools are renamed. When a change is detected, the agent can ignore it, patch its
 steps, rewind, or run two copies. We are building a benchmark to test whether one recovery strategy is best or the
 choice depends on the situation. It injects controlled changes into recorded runs of the $\tau^2$-bench airline
 benchmark, branches each run once per strategy, and scores every branch on correctness, latency, wasted compute,
-context size and risk. The harness is built and validated, and about 1,650 branches have run on two small
+context size and risk. The harness is built and validated, and about 1,730 branches have run on two small
 open-weight models. The first results show the best strategy changing with the situation: ignoring a breaking change always fails, rewinding after the agent has acted lowers success,
 running two copies rarely justifies its cost, and checking for changes only before the agent modifies the database
-recovers worse than checking before every tool call. The samples are small, and the main experiments are still ahead.
+(and at the end) recovers worse than checking before every tool call. The samples are small, and the main experiments are still ahead.
 \end{abstract}
 
 % =====================================================================================
@@ -77,33 +77,31 @@ for which changes matter; and (3) validated local pilots with first results.
 \section{Related work}
 
 \paragraph{Recovery after a change.}
-REVISE~\citep{revise} is the closest prior system. It recomputes only the steps of an agent workflow that depend on
-a revision, using an explicit dependency graph, and makes 31--44\% fewer model calls than recomputing every later step
-(41--56\% fewer than restarting). Our
-``selective recompute'' adapts this idea to agents whose dependencies must be inferred. AgentRewind~\citep{agentrewind}
+REVISE~\citep{revise} is the closest prior system. It recomputes only the steps of a structured graph workflow (LangGraph,
+LLMCompiler) that depend on a revision, tracing which state fields each step reads, and makes 31--44\% fewer model
+calls than recomputing every later step (41--56\% fewer than restarting). Our ``selective recompute'' adapts this
+idea to a free-form conversation, which has no workflow graph. AgentRewind~\citep{agentrewind}
 rewinds context and workspace together but cannot undo outside effects. Zhang and Liu~\citep{recoverability} argue that
 recovery, including withholding automatic continuation, should be an explicit decision.
 
 \paragraph{When a change is worth reacting to.}
-Zheng et al.~\citep{staleunsafe} find that guards blocking any action whose inputs changed blocked 92--95\% of
-harmless changes and gave up as much as 43\% of safely completable tasks; a guard checking whether the action was
-still valid blocked none. PlanFence~\citep{planfence} shows that fresh data is not enough when
-the \emph{plan} is stale. Freshness-only checks issued all 330 actions from obsolete plans. These results motivate two
-of our variables: whether a change matters, and how precisely the system checks.
+Zheng et al.~\citep{staleunsafe} find that freshness-based guards blocked 92--95\% of harmless changes and gave up as much as 43\% of safely completable
+tasks; a guard checking whether the action's condition still held blocked none. PlanFence~\citep{planfence} shows that fresh data is not enough when
+the \emph{plan} is stale. In its controlled replay, freshness-only checks issued all 330 actions from obsolete plans. These motivate two
+of our variables: whether a change matters, and how precisely we check.
 
 \paragraph{Can models use updated information?}
 STALE~\citep{stale} finds that updated evidence often reaches the model but does not govern its answers: the best
-model tested answers only 55.2\% of queries correctly, and outdated and updated memories are kept side by side without
-the outdated ones being marked. Zhang et al.~\citep{maskingstale} find that hiding stale observations
-helps only in some regimes, a precedent for reporting a ``regime map''.
+model tested scores only 55.2\% overall, and in the strongest memory system they diagnose, outdated and updated
+memories coexist without either being marked as current. Zhang et al.~\citep{maskingstale} find that hiding stale observations
+(there, simply old ones, not outdated ones) helps only in some regimes, a precedent for reporting a ``regime map''.
 
 \paragraph{Undoing actions; testbed.}
 Compensation~\citep{sagallm} and effect buffering~\citep{atomix} let agents undo or delay effects;
 ACRFence~\citep{acrfence} shows restoring a checkpoint can duplicate payments; we borrow per-authorization use counts
-from Xu et al.~\citep{caplease} for our risk score. Speculative execution for agent workflows~\citep{specexec}
-starts work before its inputs are confirmed, holds side effects behind a commit point and discards wrong guesses,
-deciding by expected cost. Our Fork applies this existing mechanism to recovery; we do not claim it as new. We build on $\tau^2$-bench~\citep{tau2}, where an agent
-serves a simulated airline customer and is graded mainly on the database's final state. To our knowledge, no prior work
+from Xu et al.~\citep{caplease} for our risk score. Speculative execution~\citep{specactions,specexec} runs predicted agent
+actions early, holds side effects behind a commit point and keeps only correct guesses. Our Fork applies this existing mechanism to recovery; we do not claim it as new. We build on $\tau^2$-bench~\citep{tau2}, whose airline domain comes
+from $\tau$-bench~\citep{taubench}: an agent serves a simulated customer and is graded mainly on the database's final state. To our knowledge, no prior work
 compares a broad set of recovery strategies across controlled situations, under explicit operator priorities, and
 tests on held-out situations whether the best choice depends on the situation.
 
@@ -116,14 +114,15 @@ All experiments use the airline domain of $\tau^2$-bench. A simulated customer, 
 written instructions, asks the agent for something like ``change my flight to next Tuesday and use my gift card''.
 The agent has fourteen tools. Some only read (look up a user, a reservation or flights), and some change the
 airline's database (book, change or cancel a reservation). It must also follow a written airline policy. A task is
-solved if the database ends in the same state that the known correct solution would leave.
+solved if the database ends in the same state that the known correct solution would leave. We skip $\tau^2$'s
+check that the agent told the customer required facts (6 of 50 tasks).
 
 \textbf{Record}: run the agent once with nothing unusual
 happening, and save every step. \textbf{Inject}: go back to a chosen step and change one thing in the world, such as
 a database field, a tool's name, or a policy rule. \textbf{Branch}: from that point, continue the run once per
 recovery strategy; each continuation is an \emph{arm}. \textbf{Score}: grade every arm on five scores
 (Section~\ref{sec:scoring}). Because every arm continues from exactly the same state, differences between arms are
-caused by the strategy, not by chance earlier in the conversation.
+caused by the strategy, not by chance.
 
 
 \subsection{The situations: configuration variables}
@@ -131,7 +130,7 @@ caused by the strategy, not by chance earlier in the conversation.
 We describe each situation by \emph{configuration variables} C1--C11 (Table~\ref{tab:config}). Some describe the
 change. Others describe the \emph{change monitor}, the part of our harness that records the version of everything the agent
 reads and later checks whether it has changed. C11 is the model. C5 describes the operator and affects only scoring.
-The proposal's ``validate at commit'' strategy is really a choice of \emph{when} to check, the lazy level of C6.
+The proposal's ``validate at commit'' strategy is really the lazy level of C6.
 
 \begin{table}[t]\centering\small
 \begin{tabularx}{\linewidth}{@{}l l Y@{}}\toprule
@@ -139,7 +138,7 @@ The proposal's ``validate at commit'' strategy is really a choice of \emph{when}
 \multicolumn{3}{@{}l}{\emph{The change}}\\
 C1 & Locality & one field (a customer's city) / a whole record (a flight replaced) / global (a policy rule or tool name)\\
 C2 & Relevance & harmless / changes a value but the plan still works / breaks the plan (a needed tool is renamed) /
-  makes continuing unsafe (policy now forbids the refund). Labelled automatically (Section~\ref{sec:built}).\\
+  makes continuing unsafe (policy now forbids the refund). Labeled automatically (Section~\ref{sec:built}).\\
 C3 & Timing & \emph{pending}: after the agent read the data, before it acted / \emph{committed}: after it acted\\
 C4 & Reversibility & the next action only reads / can be undone (a booking) / cannot be undone (a cancellation)\\
 \midrule
@@ -151,6 +150,7 @@ C7 & How precisely & any change to the record / changes to fields the agent saw 
 C8 & Dependency record & which later steps used the data: assume all did / each tool declares it / the agent cites it\\
 C9 & Compression & full history / older history summarized, losing links between steps and data\\
 \midrule
+\multicolumn{3}{@{}l}{\emph{Model and operator}}\\
 C11 & Model & open-weight Qwen models: 4B parameters (pilot), 9B and 27B (main study)\\
 C5 & Operator profile & latency-sensitive / cost-sensitive / safety-critical. Applied only when scoring.\\\bottomrule
 \end{tabularx}
@@ -196,10 +196,11 @@ away, such as a rewound stretch or a discarded fork?
 \paragraph{Pareto frontier.} A strategy is \emph{dominated} if another is at least as good on every score and better
 on at least one. The undominated strategies form the \emph{Pareto frontier}, the set of reasonable choices. Because
 measurements are noisy, a strategy counts as dominated only if it loses in at least 95\% of statistical resamples,
-drawn by task so that a few easy or hard tasks cannot decide the outcome.
+drawn by task so that a few easy or hard tasks cannot decide the outcome. Figure~\ref{fig:pareto} applies it to
+success and tokens only.
 
 \paragraph{Operator profiles (C5).} Operators weigh the scores differently, so we define three profiles as sets of
-weights (Table~\ref{tab:profiles}). After dividing each score by its interquartile range across runs, an arm's
+weights (Table~\ref{tab:profiles}). After dividing each score by its interquartile range across runs (its standard deviation if that range is zero, as for 0/1 success), an arm's
 \emph{utility} is its weighted correctness minus its weighted latency, waste, footprint and risk, minus a flat penalty
 if it escalates.
 
@@ -233,7 +234,7 @@ pilot; the core strategies plus silent update (R2), escalation (R8), and a varia
 the changed fields (R4d). The main experiment uses 24 situations out of the
 3,888 combinations of C1--C4 and C6--C9. They form a \emph{D-optimal main-effects design}: the 24 combinations from which each
 variable's separate effect can be estimated most precisely, assuming effects add up. A search picks the rows of the
-design matrix $X$ (one row per situation; per variable, one $\pm1$/0 column for each level but the last) that maximise $\det(X^\top X)$. No perfectly
+design matrix $X$ (one row per situation; per variable, one $\pm1$/0 column for each level but the last) that maximize $\det(X^\top X)$. No perfectly
 balanced 24-row design exists, since balancing pairs of three-level variables needs a multiple of 9 rows; ours
 reaches 95\% of the efficiency such a design would have, every level appears at least seven-eighths as often as balance requires, and
 no two variables correlate by more than 0.24. It cannot estimate interactions, which the regime map does not need.
@@ -242,12 +243,13 @@ other variables, we add two one-variable sweeps of C6 and C7 for Replace and fla
 everything else fixed. They test RQ2 and the proposal's claim that checking early is better than checking late.
 
 \paragraph{Out of scope.}
-A coding environment; mining real agent logs; live experiments on shared GPU servers; multiple changes per run; a closed frontier model, a 122B model and a second environment; a stale-memory probe set.
+A coding environment; mining real agent logs; live experiments on shared GPU servers; multiple changes per run; a closed frontier model, the 122B mixture-of-experts model (Qwen3.5-122B-A10B) and a second environment; a stale-memory probe set.
 
 \paragraph{Task supply.} Only 26 of the 50 airline tasks change the database, and only 13 change it
 more than once. ``Committed'' timing needs a change that has already happened, so the main experiment has at most 26
-tasks, not the 40 planned. With three recordings per task, only differences in success of about 15 percentage points
-or more within one situation are detectable: enough to find where the winner changes, not for fine rankings.
+tasks, not the 40 planned. With three recordings per task (78 paired arms), a McNemar test (5\% significance, 80\% power,
+a quarter of pairs disagreeing) detects success differences of about 15 points within one situation; a within-task
+correlation of 0.1--0.5 raises this to about 17--22. That is enough to find where the winner changes, not for fine rankings.
 
 % =====================================================================================
 \section{Implementation and validation}\label{sec:built}
@@ -267,13 +269,13 @@ harmless if replaying the correct solution from the injection point leaves the o
 \paragraph{Running models locally.}\label{sec:running}
 To build confidence in the procedure before any cloud runs, we ran everything on a laptop GPU with 12\,GB of memory, serving
 Qwen3.5-4B and a 4-bit compressed Qwen3.5-9B through the open-source vLLM server. Runs are resumable and restart themselves
-after crashes, so they run unattended overnight. Pilot 1 found harness bugs, fixed before any results reported here.
+after crashes, so they run unattended overnight. Pilot 1 found harness bugs, which were fixed before any of the results reported here were produced.
 Pilot 2 ran 868 arms in about 19 hours and passed every validity check for both models
 (4B / 9B): unparseable tool calls 1.7\% / 0.5\% (limit 2\%); calls citing the data they relied on, needed for C8,
 99.9\% / 100\% (limit 80\%); resumed recordings reproducing the next action, 29 and 30 of 30 (limit 90\%); no crashes. A \emph{rerun} corrects the two problems described in
-Section~\ref{sec:data}: its 9B part (240 arms) is complete and its 4B part is 40\% complete (193 of 480 arms). A
+Section~\ref{sec:data}: its 9B part (240 arms, 228 runnable) is complete and its 4B part is 55\% complete (264 of 480 arms). A
 follow-up on the 9B recordings (360 arms) adds R2, R4d, R8 and the C6 and C7 sweeps (Section~\ref{sec:sweeps}). In
-all, about 1,650 arms have run without a crash.
+all, about 1,730 arms have run without a crash.
 
 
 % =====================================================================================
@@ -290,8 +292,8 @@ that change. This gives situations A (harmless, pending), B (harmless, committed
 (C8), no compression (C9); each recording is branched into the core strategies.
 
 We report two data sets. \textbf{Pilot 2's 4B} used the first ten airline tasks that change the database, two
-recordings each (468 arms). \textbf{The rerun's 9B} uses the ten tasks that change it at least twice, so that a
-breaking change after the first still matters, one recording each (228 arms).
+recordings each (468 arms: one recording never changed the database, so it has no B or D). \textbf{The rerun's 9B} uses the ten tasks that change it at least twice, so that a
+breaking change after the first still matters, one recording each (228 arms; again one recording has no B or D).
 
 \paragraph{Only arms from solved recordings count.} If a recording failed its task with no change (6 of 20 4B, 6 of 10
 9B), no strategy is to blame, so we keep only arms from solved recordings: 336 4B arms on 14 recordings, 96 9B arms on
@@ -300,16 +302,17 @@ breaking change after the first still matters, one recording each (228 arms).
 \paragraph{Two problems in pilot 2 affect its 4B data.} First, its relevance labels judged a change against
 the whole correct solution, not the steps still to come, so its D renamed a tool usually never needed again and was
 in effect harmless (Ignore succeeded in 79\% of 4B arms). The rerun labels
-only the remaining steps; there, Ignore solved none of the 9B's D arms, nor any of the 7 D arms run so far in the
-4B rerun. Second, in 405 of pilot 2's 4B arms the model
-sometimes ended a turn with no message or tool call; retries recovered most, but a few reached the simulated customer.
+only the remaining steps; there, Ignore solved none of the 9B's D arms and 1 of the 10 run so far in the 4B rerun.
+In that arm the agent had already used the renamed tool, earlier than the correct solution does, so the label
+wrongly called the change breaking. Second, in 405 of pilot 2's 468 4B arms the model
+ended at least one turn with no message or tool call; retries recovered most, but a few reached the simulated customer.
 The rerun adds a final retry with reasoning disabled, and no empty turn reached the customer.
 
 \begin{figure}[t]\centering
 \includegraphics[width=0.84\linewidth]{figures/pareto_l1.pdf}
 \caption{Success rate against total tokens per episode for each strategy, by situation (columns) and data set (rows).
 Means over arms from solved recordings (14 per point for the 4B, 4 for the 9B), with 95\% task-resampled
-intervals. Hollow: another strategy is at least as successful and as cheap in 95\% of resamples.}\label{fig:pareto}
+intervals. Hollow: dominated on success and tokens in 95\% of resamples.}\label{fig:pareto}
 \end{figure}
 
 \begin{table}[t]\centering\small
@@ -329,7 +332,7 @@ Findings 1, 3 and 4 hold in both data sets (Figure~\ref{fig:pareto}, Table~\ref{
 pilot 2 (not shown).
 
 \paragraph{1. Ignoring a breaking change fails every time.} Ignore solved no C arm in either data set and no D arm in
-the rerun, even counting failed recordings (0 of 9 tasks). In C, the 4B agent spent 332k tokens retrying the missing
+the rerun, even counting failed recordings (0 of 9 tasks); the one 4B-rerun success (Section~\ref{sec:data}) was a mislabeled, in effect harmless change. In C, the 4B agent under Ignore spent 332k tokens retrying the missing
 tool, against 75k for Selective recompute; strategies that reacted recovered 50--100\% of arms.
 
 \paragraph{2. Before the agent acts, Selective recompute handles a breaking change best on the 4B.} It solved all 14
@@ -341,21 +344,21 @@ with Replace and flag for worst. It used 1.5 to 2.3 times the tokens of Replace 
 the 7 authorization-risk events in B and D. 
 
 \paragraph{4. Running two copies (Fork) rarely justified its cost.} Fork never clearly beat the best single strategy, yet its
-discarded copy wasted 47--286k tokens per episode, and it used 1.5 to 5 times the tokens of Selective recompute. This
-is an upper bound, since Fork was given the true relevance label to choose its survivor.
+discarded copy wasted 47--286k tokens per episode, and it used 1.5 to 5 times the tokens of Selective recompute. It is
+an upper bound, as Fork used the true relevance label.
 
 \paragraph{5. After harmless changes, the strategies are hard to tell apart.} On the 4B no strategy wins A or B with
-P(best) above 0.6. On the 9B, Selective recompute wins A confidently, but on four tasks. Noise limits these comparisons: even
+P(best) above 0.6. On the 9B, Selective recompute wins A confidently, but only on four tasks. Noise limits these comparisons: even
 under Ignore, a fifth of the 4B's A arms failed only because the rest of the conversation was resampled.
 
 \paragraph{Does the winner change with the situation (RQ1a)?} Yes, so far clearly only between harmless and breaking
-changes and between before and after acting. 10 of the 24 winners are confident (P(best) at least 0.8).
+changes and between before and after acting. 10 of the 24 winners have P(best) $\ge 0.8$.
 
 
 \subsection{When and how precisely to check (9B)}\label{sec:sweeps}
 On the 9B recordings we also ran R2, R4d and R8, and varied C6 and C7 for Replace and flag and Selective recompute
 (360 arms, 144 from solved recordings). With four tasks per comparison, we report only patterns that also hold when
-all ten recordings are kept.
+all recordings are kept (ten, or nine for committed timing).
 
 \paragraph{6. Checking lazily hurt after breaking changes.} Checking only before a database change and at the end
 lowered success in all four breaking-situation comparisons (C and D, both strategies): 25--50\% of arms against
@@ -378,7 +381,7 @@ arm counts as failed (9--29k tokens), and R8 cannot win under any profile.
 % =====================================================================================
 \section{Discussion: what works and what does not}
 
-\paragraph{What works.} The harness and its validity checks work, and the corrected labels behave as intended. Three effects are consistent under both data filters: ignoring a breaking
+\paragraph{What works.} The harness and its validity checks work, and the corrected labels mostly behave as intended (one mislabel, Section~\ref{sec:data}). Three effects are consistent under both data filters: ignoring a breaking
 change fails, checking lazily recovers worse than checking before every tool call, and the notice in Replace and
 flag matters. These are the situation-dependent differences the regime map is built to find.
 
