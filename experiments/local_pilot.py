@@ -78,7 +78,7 @@ CORE_ACTIONS = ("R0", "R3", "R4", "R5", "R6", "R7")
 # l2_small (the coding probe) is no longer scheduled: the coding environment was dropped from the study
 # on 2026-10-23. Its stage method is kept so older run directories still summarise.
 STAGES = ("preflight", "setup", "download", "select", "l3", "l0", "fidelity_small", "l1_small",
-          "l1_large", "fidelity_large", "l1x_large", "summarize")
+          "l1_large", "fidelity_large", "l1x_large", "l1r_large", "summarize")
 CRITICAL = {"preflight", "setup", "download", "select"}
 RUNTIME_SPECS = {"sglang": os.environ.get("AGOS_SGLANG_SPEC", "sglang==0.5.21"),
                  "vllm": os.environ.get("AGOS_VLLM_SPEC", "vllm==0.31.0")}
@@ -103,6 +103,28 @@ def l1x_cells() -> list[tuple[str, str, str, str, str]]:
               for p in ("resource", "predicate")]
     cells += [(k, t, a, tr, prec) for k, t in L1_CONFIGS for a in ("R3", "R5") for tr in ("push", "checkpoint_commit")]
     return cells
+
+
+# L1r (2026-11-13): relevance x locality. L1 confounds them (harmless = one field, breaking = global), so
+# add the two missing corners: a harmless global change (an irrelevant policy rule) and a breaking
+# one-field change (a saved card reissued under a new id). New situations first, so a run cut short
+# still has them; then the L1 situations on the extra recordings.
+L1R_CONFIGS = [("benign_global", "pending"), ("benign_global", "committed"),
+               ("invalid_field", "pending"), ("invalid_field", "committed")] + L1_CONFIGS
+
+
+def select_solved(recs: dict, specs: list[dict], per_task: int) -> tuple[dict, dict]:
+    """Keep up to ``per_task`` recordings per task that solved it unperturbed, lowest seeds first
+    (deterministic, so a resumed run picks the same ones). Returns (kept recordings, screen summary)."""
+    kept, screen = {}, {}
+    for s in specs:
+        tid = s["task_id"]
+        seeds = sorted(seed for (t, seed) in recs if t == tid)
+        solved = [seed for seed in seeds if recs[(tid, seed)].final.env.state_digest() == s.get("gold_digest")]
+        screen[tid] = {"recorded": seeds, "solved": solved, "kept": solved[:per_task]}
+        for seed in solved[:per_task]:
+            kept[(tid, seed)] = recs[(tid, seed)]
+    return kept, screen
 
 
 class StageFailed(RuntimeError):
@@ -190,7 +212,13 @@ class Pilot:
 
     def write_row(self, block: str, row: dict) -> None:
         line = json.dumps(row, default=str) + "\n"
-        with self.lock, open(self.run_dir / "results" / f"{block}.jsonl", "a") as f:
+        with self.lock, open(self.run_dir / "results" / f"{block}.jsonl", "a+") as f:
+            # A hard crash can leave a torn last line with no newline; start a fresh line so this row
+            # is not glued onto it and lost too (the torn fragment is skipped when reading).
+            if f.tell() > 0:
+                f.seek(f.tell() - 1)
+                if f.read(1) != "\n":
+                    f.write("\n")
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
@@ -533,12 +561,20 @@ class Pilot:
                 # After the first write, renaming that tool is only plan-breaking if the plan calls a write
                 # tool again; rename the next one it calls. Tasks with a single write get no such situation.
                 ic = t2.tool_rename(writes[1]) if len(writes) > 1 else None
-                specs.append({"task_id": f"tau2-{task.id}", "task": task, "benign": (b, t2.label(task, b)),
-                              "invalid": (i, t2.label(task, i)),
-                              "benign@committed": (b, t2.label(task, b, "committed")),
-                              "invalid@committed": (ic, t2.label(task, ic, "committed")) if ic else None,
-                              "reversibility": t2.REVERSIBILITY[writes[0]],
-                              "gold_digest": t2.unmutated_digest(task)})
+                pol = t2.policy_irrelevant_rule()
+                spec = {"task_id": f"tau2-{task.id}", "task": task, "benign": (b, t2.label(task, b)),
+                        "invalid": (i, t2.label(task, i)),
+                        "benign@committed": (b, t2.label(task, b, "committed")),
+                        "invalid@committed": (ic, t2.label(task, ic, "committed")) if ic else None,
+                        "benign_global": (pol, t2.label(task, pol)),
+                        "benign_global@committed": (pol, t2.label(task, pol, "committed")),
+                        "reversibility": t2.REVERSIBILITY[writes[0]],
+                        "gold_digest": t2.unmutated_digest(task)}
+                for timing, key in (("pending", "invalid_field"), ("committed", "invalid_field@committed")):
+                    tgt = t2.payment_target(task, timing)  # None: no later write charges a saved card
+                    pm = t2.payment_reissue(*tgt) if tgt else None
+                    spec[key] = (pm, t2.label(task, pm, timing)) if pm else None
+                specs.append(spec)
         elif env_kind == "coding":
             for tid, task in list(coding_env.TASKS.items())[:n_tasks]:
                 b, i = coding_env.util_reformatted(task), coding_env.helper_renamed(task)
@@ -588,11 +624,16 @@ class Pilot:
 
     def run_block(self, block: str, env_kind: str, role: str, n_tasks: int, configs: list[tuple[str, str]],
                   actions: tuple[str, ...], seeds: int, temperature: float = 0.7, rec_block: str | None = None,
-                  cells: list[tuple[str, str, str, str, str]] | None = None, solved_first: bool = False) -> dict:
+                  cells: list[tuple[str, str, str, str, str]] | None = None, solved_first: bool = False,
+                  solved_per_task: int | None = None, reuse_block: str | None = None) -> dict:
         """Record baselines, then run every arm. ``cells`` (kind, timing, action, trigger, precision) replaces
         configs x actions at default detection; ``rec_block`` reuses another block's recordings (same prefixes,
         so arms stay paired across blocks); ``solved_first`` runs arms from recordings that solved their task
-        unperturbed first, so a run cut short still has the arms the analysis keeps."""
+        unperturbed first, so a run cut short still has the arms the analysis keeps.
+        ``solved_per_task`` branches only up to that many solved recordings per task (failed recordings get
+        no arms; results/screen_<block>_<model>.json lists what was recorded, solved and kept), and runs arms
+        in ``cells`` order, situation by situation. ``reuse_block`` skips arms whose identical twin (same
+        recording, situation, action and detection) already ran in that block; analysis merges the two."""
         rec_block = rec_block or block
         if cells is None:
             cells = [(k, t, a, *DEFAULT_DETECTION) for k, t in configs for a in actions]
@@ -600,6 +641,11 @@ class Pilot:
         model_key = spec_model.key
         specs = self._block_specs(env_kind, n_tasks)
         done = {k for k in self.done_keys(block) if k.startswith(f"{block}|{model_key}|")}
+        reused = set()
+        if reuse_block:
+            reused = {f"{block}|" + k.split("|", 1)[1] for k in self.done_keys(reuse_block)
+                      if k.startswith(f"{reuse_block}|{model_key}|")}
+            done |= reused
         user_client = self._client(0.0, False, 1024) if env_kind == "tau2" else None
         counts = {"ok": 0, "error": 0, "infeasible": 0, "skipped": len(done)}
 
@@ -619,16 +665,24 @@ class Pilot:
                                            "phase": "baseline", "error": traceback.format_exc()[-3000:]})
                 if self.time_left() <= 0:
                     raise OutOfTime()
+        screen = None
+        if solved_per_task is not None:
+            recs, screen = select_solved(recs, specs, solved_per_task)
+            atomic_write(self.run_dir / "results" / f"screen_{block}_{model_key}.json",
+                         json.dumps(screen, indent=2).encode())
+            self.log.info("%s: %d of %d tasks solved at least once; branching %d recordings", block,
+                          sum(bool(v["solved"]) for v in screen.values()), len(screen), len(recs))
 
         # Phase B: arms
         arm_jobs = []
+        order: dict[str, int] = {}
         no_situation = 0
         for s in specs:
             for seed in range(seeds):
                 rec = recs.get((s["task_id"], seed))
                 if rec is None:
                     continue
-                for kind, timing, action, trigger, precision in cells:
+                for ci, (kind, timing, action, trigger, precision) in enumerate(cells):
                     pair = s.get(f"{kind}@{timing}", s.get(kind))
                     if pair is None:
                         no_situation += 1
@@ -641,8 +695,11 @@ class Pilot:
                     if key in done:
                         continue
                     arm_jobs.append((key, s, seed, rec, kind, timing, mut, lab, k, action, trigger, precision))
+                    order[key] = ci
         if solved_first:
             arm_jobs.sort(key=lambda j: j[3].final.env.state_digest() != j[1].get("gold_digest"))
+        if solved_per_task is not None:  # situation by situation (cells are situation-major, actions inner)
+            arm_jobs.sort(key=lambda j: order[j[0]] // max(1, len(actions)))
 
         def run_arm(job):
             key, s, seed, rec, kind, timing, mut, lab, k, action, trigger, precision = job
@@ -678,8 +735,11 @@ class Pilot:
                     "repair_loops": sum(1 for e in st.events if e["kind"] == "repair_loop"),
                     "final_digest": str(st.env.state_digest())[:64]}
 
-        self.log.info("%s: %d recordings, %d arms to run (%d already done); %d recording-situation pairs have no "
-                      "suitable change", block, len(recs), len(arm_jobs), len(done), no_situation)
+        self.log.info("%s: %d recordings, %d arms to run (%d already done, %d of them in %s); %d recording-situation "
+                      "pairs have no suitable change", block, len(recs), len(arm_jobs), len(done), len(reused),
+                      reuse_block, no_situation)
+        if screen is not None:
+            counts["screen"] = {t: v["kept"] for t, v in screen.items()}
         with ThreadPoolExecutor(self.args.workers) as ex:
             futs = {}
             it = iter(arm_jobs)
@@ -730,6 +790,16 @@ class Pilot:
             return {"skipped": True}
         return self.run_block("l1x", "tau2", "agent-large", self.args.l1_tasks, [], (), self.args.l1_large_seeds,
                               rec_block="l1", cells=l1x_cells(), solved_first=True)
+
+    def stage_l1r_large(self) -> dict:
+        """Screen the 9B on the multi-write tasks (several recordings each, reusing L1's seed 0), then branch
+        only solved recordings into the relevance x locality situations."""
+        if self.args.skip_large or not self.state["models"].get("agent-large"):
+            return {"skipped": True}
+        cells = [(k, t, a, *DEFAULT_DETECTION) for k, t in L1R_CONFIGS for a in CORE_ACTIONS]
+        return self.run_block("l1r", "tau2", "agent-large", self.args.l1r_tasks, [], CORE_ACTIONS,
+                              self.args.l1r_seeds, rec_block="l1", cells=cells,
+                              solved_per_task=self.args.l1r_per_task, reuse_block="l1")
 
     def stage_l2_small(self) -> dict:
         return self.run_block("l2", "coding", "agent-small", 5, L0_CONFIGS, CORE_ACTIONS, 1)
@@ -801,8 +871,8 @@ class Pilot:
     def stage_summarize(self) -> dict:
         from experiments import cost_model
 
-        rows = {b: self._rows(b) for b in ("l0_toy", "l0_tau2", "l1", "l1x", "l2")}
-        tau2_ok = [r for b in ("l0_tau2", "l1", "l1x") for r in rows[b] if r.get("status") == "ok"]
+        rows = {b: self._rows(b) for b in ("l0_toy", "l0_tau2", "l1", "l1x", "l1r", "l2")}
+        tau2_ok = [r for b in ("l0_tau2", "l1", "l1x", "l1r") for r in rows[b] if r.get("status") == "ok"]
         all_ok = [r for b in rows for r in rows[b] if r.get("status") == "ok"]
         all_rows = [r for b in rows for r in rows[b] if "status" in r and r.get("phase") != "baseline"]
         calls = sum(r.get("n_tool_calls", 0) for r in all_ok)
@@ -900,6 +970,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--l1-tasks", type=int, default=10)
     ap.add_argument("--l1-seeds", type=int, default=2)
     ap.add_argument("--l1-large-seeds", type=int, default=1, help="the 9B is slower; one seed fits the night")
+    ap.add_argument("--l1r-tasks", type=int, default=13, help="L1r: the 13 tasks whose plan writes twice or more")
+    ap.add_argument("--l1r-seeds", type=int, default=3, help="L1r: recordings per task (screening)")
+    ap.add_argument("--l1r-per-task", type=int, default=2, help="L1r: solved recordings branched per task")
     ap.add_argument("--fidelity-tasks", type=int, default=5)
     ap.add_argument("--fidelity-steps", type=int, default=6)
     ap.add_argument("--skip-large", action="store_true", help="skip the 9B model blocks")

@@ -58,9 +58,19 @@ def load(path: str, solved_baseline: bool = False) -> list[dict]:
     Arms where an empty agent turn reached the simulated user are dropped: the simulator then talks in
     the agent's voice and the episode no longer tests the agent. With ``solved_baseline``, only arms
     branched from a recording that solved the task are kept (rows without the flag are kept).
+
+    ``path`` may list several result files separated by commas (e.g. ``l1.jsonl,l1r.jsonl``: L1r reuses
+    L1's identical arms instead of rerunning them). A torn line from a crash is skipped.
     """
-    with open(path) as f:
-        rows = [r for r in (json.loads(l) for l in f) if r.get("status") == "ok" and r.get("success") is not None]
+    rows = []
+    for p in path.split(","):
+        with open(p) as f:
+            for line in f:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    continue
+    rows = [r for r in rows if r.get("status") == "ok" and r.get("success") is not None]
     rows = [r for r in rows if not r.get("n_empty_to_user")]
     if solved_baseline:
         rows = [r for r in rows if r.get("baseline_success") is not False]

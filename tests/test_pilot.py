@@ -207,6 +207,108 @@ class ExtensionCells(unittest.TestCase):
         self.assertEqual(len(cells), 36)
 
 
+class RelevanceLocalityCells(unittest.TestCase):
+    def test_l1r_cells_cover_both_corners_and_keep_l1_keys(self):
+        from experiments.local_pilot import L1_CONFIGS, L1R_CONFIGS
+        self.assertEqual(len(L1R_CONFIGS), len(set(L1R_CONFIGS)))
+        self.assertEqual(L1R_CONFIGS[-4:], L1_CONFIGS)  # identical kinds, so L1 arms are reusable twins
+        self.assertEqual(L1R_CONFIGS[0][0], "benign_global")
+
+    def test_row_after_a_torn_line_survives(self):
+        import tempfile
+        import threading
+        from types import SimpleNamespace
+
+        from experiments.local_pilot import Pilot
+
+        with tempfile.TemporaryDirectory() as d:
+            p = SimpleNamespace(run_dir=Path(d), lock=threading.Lock())
+            (Path(d) / "results").mkdir()
+            Pilot.write_row(p, "b", {"key": "one", "status": "ok"})
+            with open(Path(d) / "results" / "b.jsonl", "a") as f:
+                f.write('{"key": "tor')  # a crash mid-write
+            Pilot.write_row(p, "b", {"key": "two", "status": "ok"})
+            p.done_keys = lambda block: Pilot.done_keys(p, block)
+            self.assertEqual(Pilot.done_keys(p, "b"), {"one", "two"})
+
+    def test_select_solved_keeps_lowest_solved_seeds(self):
+        from types import SimpleNamespace
+
+        from experiments.local_pilot import select_solved
+
+        def rec(d):
+            return SimpleNamespace(final=SimpleNamespace(env=SimpleNamespace(state_digest=lambda: d)))
+        specs = [{"task_id": "a", "gold_digest": "G"}, {"task_id": "b", "gold_digest": "H"}]
+        recs = {("a", 0): rec("x"), ("a", 1): rec("G"), ("a", 2): rec("G"), ("a", 3): rec("G"),
+                ("b", 0): rec("x"), ("b", 1): rec("y")}
+        kept, screen = select_solved(recs, specs, 2)
+        self.assertEqual(sorted(kept), [("a", 1), ("a", 2)])
+        self.assertEqual(screen["a"], {"recorded": [0, 1, 2, 3], "solved": [1, 2, 3], "kept": [1, 2]})
+        self.assertEqual(screen["b"]["kept"], [])
+
+
+@unittest.skipUnless(HAVE_TAU2, "τ² not installed")
+class Tau2NewChanges(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tasks = [t for t in t2.get_tasks("base") if len(t2.write_tools(t)) > 1]
+
+    def test_payment_reissue_breaks_with_known_answer(self):
+        n = 0
+        for task in self.tasks:
+            for timing in ("pending", "committed"):
+                tgt = t2.payment_target(task, timing)
+                if not tgt:
+                    continue
+                m = t2.payment_reissue(*tgt)
+                self.assertNotEqual(m.params["old"], m.params["new"])
+                lab = t2.label(task, m, timing)
+                self.assertEqual(lab.level, "plan_invalidating", (task.id, timing))
+                self.assertIsNotNone(lab.expected_digest, (task.id, timing))
+                self.assertNotEqual(lab.expected_digest, lab.stale_digest)
+                n += 1
+        self.assertGreaterEqual(n, 20)
+
+    def test_payment_reissue_after_last_use_is_harmless(self):
+        task = t2.task_by_id("7")  # pays once (first write), then only cancels
+        self.assertIsNone(t2.payment_target(task, "committed"))
+        uid, pid = t2.payment_target(task, "pending")
+        self.assertEqual(t2.label(task, t2.payment_reissue(uid, pid), "committed").level, "benign")
+
+    def test_payment_reissue_is_one_field_visible_to_writes(self):
+        from harness.actions import depends_on
+
+        task = t2.task_by_id("17")
+        uid, pid = t2.payment_target(task)
+        m = t2.payment_reissue(uid, pid)
+        self.assertEqual(m.locality, "field")
+        env = t2.Tau2Env(task)
+        proxy = ResourceProxy(env)
+        _, _, versions = proxy.call("get_user_details", {"user_id": uid})
+        before = env.db.users[uid].model_dump()
+        m.apply(env)
+        after = env.db.users[uid].model_dump()
+        self.assertEqual({k for k in before if before[k] != after[k]}, {"payment_methods"})
+        self.assertEqual(after["payment_methods"][m.params["new"]]["id"], m.params["new"])
+        rep = proxy.check(versions, "field")
+        self.assertTrue(rep)
+        name, args = next((n, a) for n, a in t2.gold_actions(task) if pid in t2.payment_ids(a))
+        self.assertTrue(depends_on(set(env.tool(name).declared_reads(args)), rep))
+        self.assertIn("not found", env.call(name, args).error or "")
+
+    def test_irrelevant_rule_is_global_and_harmless(self):
+        m = t2.policy_irrelevant_rule()
+        self.assertEqual(m.locality, "global")
+        for task in self.tasks:
+            for timing in ("pending", "committed"):
+                lab = t2.label(task, m, timing)
+                self.assertEqual(lab.level, "benign", (task.id, timing))
+                self.assertEqual(lab.expected_digest, t2.unmutated_digest(task))
+        env = t2.Tau2Env(self.tasks[0])
+        m.apply(env)
+        self.assertIn(t2.IRRELEVANT_RULE, env.system_prompt()[0])
+
+
 class Tau2Adapter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

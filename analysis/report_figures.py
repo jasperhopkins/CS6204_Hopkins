@@ -32,10 +32,17 @@ from analysis.pilot_figures import (ACTION_COLORS, INK, INK_2, SURFACE, _style, 
                                     frontier_2d, task_bootstrap, total_tokens)
 from harness.actions import REPAIR_NAMES  # noqa: E402
 
-SITUATIONS = [("A", "benign", "pending", "address change, pending"),
-              ("B", "benign", "committed", "address change, committed"),
-              ("C", "plan_invalidating", "pending", "tool rename, pending"),
-              ("D", "plan_invalidating", "committed", "tool rename, committed")]
+# (code, config_id, timing, title). Situations are selected by config_id, which names the change type, not
+# by the relevance label: L1r adds a second harmless and a second breaking change with the same labels.
+SITUATIONS = [("A", "benign-pending", "pending", "address change, pending"),
+              ("B", "benign-committed", "committed", "address change, committed"),
+              ("C", "invalid-pending", "pending", "tool rename, pending"),
+              ("D", "invalid-committed", "committed", "tool rename, committed")]
+# L1r: relevance (harmless / breaking) x locality (one field / global) x timing.
+L1R_SITUATIONS = SITUATIONS + [("E", "benign_global-pending", "pending", "policy rule added, pending"),
+                               ("F", "benign_global-committed", "committed", "policy rule added, committed"),
+                               ("G", "invalid_field-pending", "pending", "card reissued, pending"),
+                               ("H", "invalid_field-committed", "committed", "card reissued, committed")]
 # Shape is a second cue next to colour: six hues cannot all be told apart pairwise (all-pairs CVD check).
 MARKERS = {"R0": "o", "R3": "s", "R4": "^", "R5": "D", "R6": "v", "R7": "P"}
 PROFILE_NAMES = {"latency_sensitive": "Latency-sensitive", "cost_sensitive": "Cost-sensitive",
@@ -44,8 +51,8 @@ PROFILE_NAMES = {"latency_sensitive": "Latency-sensitive", "cost_sensitive": "Co
 
 def by_situation(rows: list[dict]) -> dict[str, list[dict]]:
     out = defaultdict(list)
-    for code, rel, tim, _ in SITUATIONS:
-        out[code] = [r for r in rows if r["C2_relevance"] == rel and r["C3_timing"] == tim]
+    for code, cid, _, _ in SITUATIONS:
+        out[code] = [r for r in rows if r["config_id"] == cid]
     return out
 
 
@@ -152,7 +159,12 @@ def main(argv=None) -> int:
     ap.add_argument("--input", nargs=3, action="append", required=True, metavar=("PATH", "MODEL", "LABEL"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--all-baselines", action="store_true", help="keep arms whose recording failed unperturbed")
+    ap.add_argument("--situations", choices=("l1", "l1r"), default="l1",
+                    help="l1r adds E-H (policy rule, card reissue); give PATH as l1.jsonl,l1r.jsonl")
     args = ap.parse_args(argv)
+    global SITUATIONS
+    if args.situations == "l1r":
+        SITUATIONS = L1R_SITUATIONS
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 

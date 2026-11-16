@@ -438,18 +438,44 @@ def task_user(task) -> str | None:
     return m.group(1) if m and m.group(1) in base["users"] else None
 
 
-def run_gold(env: Tau2Env, inject: Mutation | None = None) -> tuple[list[str], set[str]]:
+def payment_ids(args: dict) -> list[str]:
+    """Payment methods a write charges: ``payment_id`` (updates) or ``payment_methods`` (bookings)."""
+    ids = [args["payment_id"]] if args.get("payment_id") else []
+    ids += [p["payment_id"] for p in args.get("payment_methods") or [] if isinstance(p, dict) and p.get("payment_id")]
+    return ids
+
+
+def _rewrite(args: dict, mapping: dict[str, str]) -> dict:
+    """Replace whole string values (e.g. a payment id) anywhere in a gold action's arguments."""
+    def sub(v):
+        if isinstance(v, str):
+            return mapping.get(v, v)
+        if isinstance(v, dict):
+            return {k: sub(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [sub(x) for x in v]
+        return v
+    return sub(copy.deepcopy(args))
+
+
+def run_gold(env: Tau2Env, inject: Mutation | None = None,
+             rewrite: dict[str, str] | None = None) -> tuple[list[str], set[str]]:
     """Execute the gold actions; return (errors, resource keys read or written).
 
     With ``inject``, the mutation is applied right after the first write action (committed timing).
+    With ``rewrite``, argument values are substituted in every action that runs after the mutation
+    (all of them when ``inject`` is None, since the caller has applied it already): the corrected plan.
     """
     errors, touched = [], set()
+    active = inject is None
     for name, args in gold_actions(env.task):
         renamed = {v: k for k, v in env.tool_aliases.items()}
-        out = env.call(renamed.get(name, name), copy.deepcopy(args))
+        a = _rewrite(args, rewrite) if rewrite and active else copy.deepcopy(args)
+        out = env.call(renamed.get(name, name), a)
         if inject is not None and REVERSIBILITY.get(name, READ_ONLY) != READ_ONLY:
             inject.apply(env)
             inject = None
+            active = True
         if out.error:
             errors.append(f"{name}: {out.error}")
         touched |= {r.key for r in out.reads} | set(out.writes)
@@ -502,6 +528,58 @@ def policy_append(sentence: str = "Always address the customer politely.") -> Mu
     return _mut("policy_append", "policy:main", "global", {"sentence": sentence}, fn)
 
 
+# A rule no airline task touches (τ² has no pets): a global change that is harmless for every task.
+# Used with the address change and the tool rename to separate relevance (C2) from locality (C1).
+IRRELEVANT_RULE = "Pets, including service animals in training, cannot travel in the cabin on basic economy fares."
+
+
+def policy_irrelevant_rule() -> Mutation:
+    return policy_append(IRRELEVANT_RULE)
+
+
+def payment_reissue(uid: str, old: str, new: str | None = None) -> Mutation:
+    """The bank reissued one of the user's saved cards under a new id (same type and balance).
+
+    A single field of the user record (one key of ``payment_methods``) changes, and a plan that still
+    charges the old id fails with "Payment method not found": a plan-breaking change at field locality,
+    with a known correct outcome (the gold plan charging the new id)."""
+    if new is None:  # same type prefix, next free number of the same width
+        prefix, digits = re.match(r"(.*?)(\d*)$", old).groups()
+        taken = set(_pristine()[1]["users"][uid]["payment_methods"])
+        n = int(digits or 0)
+        new = old
+        while new in taken:
+            n += 1
+            new = f"{prefix}{str(n).zfill(len(digits))}"
+
+    def fn(env: Tau2Env):
+        pm = env.db.users[uid].payment_methods
+        if old in pm and new not in pm:
+            m = pm.pop(old)
+            m.id = new
+            pm[new] = m
+        return {f"db:users/{uid}"}
+    return _mut("payment_reissue", f"db:users/{uid}", "field", {"user": uid, "old": old, "new": new}, fn)
+
+
+def payment_target(task, timing: str = "pending") -> tuple[str, str] | None:
+    """(user, payment id) for a payment reissue that breaks the rest of the plan at ``timing``: the first
+    id charged by a write the plan still has to make (after its first write, for committed timing)."""
+    uid = task_user(task)
+    if not uid:
+        return None
+    _, base = _pristine()
+    owned = base["users"][uid]["payment_methods"]
+    writes = [(n, a) for n, a in gold_actions(task) if REVERSIBILITY.get(n, READ_ONLY) != READ_ONLY]
+    if timing == "committed":
+        writes = writes[1:]
+    for _, a in writes:
+        for pid in payment_ids(a):
+            if pid in owned:
+                return uid, pid
+    return None
+
+
 def tool_rename(old: str, new: str | None = None) -> Mutation:
     new = new or f"{old}_v2"
 
@@ -531,7 +609,7 @@ def operators(task) -> list[Mutation]:
 
 
 TRUSTED_OPS = {"user_address_change", "other_user_membership", "policy_append", "tool_rename",
-               "flight_sold_out", "flight_price_up"}
+               "flight_sold_out", "flight_price_up", "payment_reissue"}
 
 
 def label(task, mutation: Mutation, timing: str = "pending") -> RelevanceLabel:
@@ -573,6 +651,20 @@ def label(task, mutation: Mutation, timing: str = "pending") -> RelevanceLabel:
             names = names[first + 1:]
         used = mutation.params["old"] in names
         level, expected = ("plan_invalidating" if used else "benign"), stale
+    elif mutation.op == "payment_reissue":
+        # Breaking iff a write still to come charges the old id; the correct outcome is the plan charging
+        # the new id instead (it must replay without new errors, or the answer is unknown).
+        fixed = Tau2Env(task)
+        rw = {mutation.params["old"]: mutation.params["new"]}
+        if timing == "committed":
+            fix_err, _ = run_gold(fixed, inject=mutation, rewrite=rw)
+        else:
+            mutation.apply(fixed)
+            fix_err, _ = run_gold(fixed, rewrite=rw)
+        if len(mut_err) > len(base_err):
+            level, expected = "plan_invalidating", (fixed.state_digest() if len(fix_err) <= len(base_err) else None)
+        else:
+            level, expected = ("benign", stale) if stale == commuted else ("value_changing", stale)
     elif len(mut_err) > len(base_err):
         level, expected = "plan_invalidating", None
     elif stale == commuted:
