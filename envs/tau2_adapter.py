@@ -663,6 +663,12 @@ def label(task, mutation: Mutation, timing: str = "pending") -> RelevanceLabel:
             fix_err, _ = run_gold(fixed, rewrite=rw)
         if len(mut_err) > len(base_err):
             level, expected = "plan_invalidating", (fixed.state_digest() if len(fix_err) <= len(base_err) else None)
+            # The task authorizes the corrected plan's charges (to the new id), not the stale plan's, whose
+            # charges to the old id fail and so would authorize nothing (bug in runs before 2026-11-17).
+            authorized = {}
+            for e in fixed.ledger.effects:
+                if e.auth_key:
+                    authorized[e.auth_key] = authorized.get(e.auth_key, 0) + 1
         else:
             level, expected = ("benign", stale) if stale == commuted else ("value_changing", stale)
     elif len(mut_err) > len(base_err):

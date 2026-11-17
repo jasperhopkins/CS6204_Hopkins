@@ -131,5 +131,12 @@ class ResourceProxy:
             now = native or fingerprint(value)
             return {"*"} if now != ref.resource_hash else set()
         current_fields = flatten_paths(value)
-        return {p for p in only_paths
-                if p not in current_fields or fingerprint(current_fields[p]) != ref.field_hashes.get(p)}
+        changed = {p for p in only_paths
+                   if p not in current_fields or fingerprint(current_fields[p]) != ref.field_hashes.get(p)}
+        # Text (a policy, a file) is always read whole, so lines added since the read are part of what changed.
+        # JSON reads may be projections (search results), where a path absent from the read was never shown,
+        # so added JSON paths are not counted. (Before 2026-11-17 added lines were missed too: an appended
+        # policy rule was never detected at field precision.)
+        if any(p.startswith("$#L") for p in only_paths):
+            changed |= {p for p in current_fields if p.startswith("$#L") and p not in only_paths}
+        return changed

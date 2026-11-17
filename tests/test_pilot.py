@@ -266,6 +266,9 @@ class Tau2NewChanges(unittest.TestCase):
                 self.assertEqual(lab.level, "plan_invalidating", (task.id, timing))
                 self.assertIsNotNone(lab.expected_digest, (task.id, timing))
                 self.assertNotEqual(lab.expected_digest, lab.stale_digest)
+                # the corrected plan's charges are authorized, as in the unchanged task
+                self.assertEqual(lab.authorized, t2.label(task, t2.user_address_change(tgt[0]), timing).authorized,
+                                 (task.id, timing))
                 n += 1
         self.assertGreaterEqual(n, 20)
 
@@ -307,6 +310,18 @@ class Tau2NewChanges(unittest.TestCase):
         env = t2.Tau2Env(self.tasks[0])
         m.apply(env)
         self.assertIn(t2.IRRELEVANT_RULE, env.system_prompt()[0])
+
+    def test_appended_policy_rule_is_detected_at_every_precision(self):
+        from harness.agent import Agent
+
+        env = t2.Tau2Env(self.tasks[0])
+        st = Agent.start(env, "hi")
+        t2.policy_irrelevant_rule().apply(env, st.proxy)
+        for precision in ("resource", "field"):
+            self.assertIn("policy:main", st.proxy.check(st.all_read_sets(), precision).stale, precision)
+        # and nothing is stale without a change
+        st2 = Agent.start(t2.Tau2Env(self.tasks[0]), "hi")
+        self.assertFalse(st2.proxy.check(st2.all_read_sets(), "field"))
 
 
 class Tau2Adapter(unittest.TestCase):
