@@ -54,7 +54,7 @@ def measure(
     wasted = [c for c in post if c.discarded]
     peeks = sum(e.get("peeks", 0) for e in state.events if e["kind"] == "check")
     return ArmMetrics(
-        success=None if lab.expected_digest is None else (digest == lab.expected_digest and not state.escalated),
+        success=None if lab.expected_digest is None else (lab.is_success(digest) and not state.escalated),
         stale_dependent=(digest == stale_ref and stale_ref != lab.expected_digest),
         escalated=state.escalated,
         steps_after_injection=max(0, state.step - inject_step),

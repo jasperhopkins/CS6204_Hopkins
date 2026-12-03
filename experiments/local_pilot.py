@@ -109,8 +109,14 @@ def l1x_cells() -> list[tuple[str, str, str, str, str]]:
 # add the two missing corners: a harmless global change (an irrelevant policy rule) and a breaking
 # one-field change (a saved card reissued under a new id). New situations first, so a run cut short
 # still has them; then the L1 situations on the extra recordings.
+# 2026-11-24: plus the one-field changes injected just before the first write ("pending_late", where the
+# global changes are always injected), so pending situations compare localities at the same depth.
+# Their labels are the pending ones (the change still precedes the whole plan).
 L1R_CONFIGS = [("benign_global", "pending"), ("benign_global", "committed"),
-               ("invalid_field", "pending"), ("invalid_field", "committed")] + L1_CONFIGS
+               ("invalid_field", "pending"), ("invalid_field", "committed")] + L1_CONFIGS + [
+               ("benign", "pending_late"), ("invalid_field", "pending_late")]
+# Rows carry the label version; analysis.fix_auth rescores only rows from before the 2026-11-17 fix.
+LABELS_VERSION = "2026-11-24"  # 2026-11-24: undo after a card reissue fixed; undo-and-redo accepted
 
 
 def select_solved(recs: dict, specs: list[dict], per_task: int) -> tuple[dict, dict]:
@@ -710,7 +716,8 @@ class Pilot:
                     "baseline_success": None if gold is None else rec.final.env.state_digest() == gold,
                     "C1_locality": mut.locality, "C2_relevance": lab.level, "C3_timing": timing,
                     "C4_reversibility": s["reversibility"], "C6_trigger": trigger,
-                    "C7_precision": precision, "C8_dep_source": "tool", "C9_compaction": "none"}
+                    "C7_precision": precision, "C8_dep_source": "tool", "C9_compaction": "none",
+                    "labels_version": LABELS_VERSION}
             if k is None:
                 return {**base, "status": "infeasible_timing"}
             t0 = time.time()

@@ -68,6 +68,7 @@ _MISSING = object()
 _TABLES = ("users", "reservations", "flights")
 _MODELS: dict[str, Any] = {}
 _PRISTINE: dict[str, Any] = {}
+_TOOL_SCHEMAS: list[tuple[str, dict]] = []  # (τ² name, OpenAI function schema); the same for every env
 
 
 def _pristine() -> tuple[str, dict]:
@@ -92,6 +93,7 @@ class Tau2Env(Environment):
         self._env: Any = None
         self.policy_suffix = ""  # policy mutations append clauses here
         self.tool_aliases: dict[str, str] = {}  # registry mutations: new name -> canonical name
+        self.key_moves: dict[str, str] = {}  # entity mutations that re-key a sub-record: old key -> new key
         self.pre_images: dict[str, dict[tuple[str, str], Any]] = {}
         self.post_images: dict[str, dict[tuple[str, str], Any]] = {}  # entity dumps right after each effect
         self._next_effect = 1
@@ -150,6 +152,7 @@ class Tau2Env(Environment):
         return state
 
     def __setstate__(self, state):
+        state.setdefault("key_moves", {})  # recordings saved before 2026-11-24
         self.__dict__.update(state)
         self._db = self._env = None
 
@@ -246,13 +249,10 @@ class Tau2Env(Environment):
 
     def tools(self) -> list[ToolSpec]:
         renamed = {v: k for k, v in self.tool_aliases.items()}
-        out = []
-        for t in self.tau2.get_tools():
-            fn = t.openai_schema["function"]
-            name = renamed.get(t.name, t.name)
-            out.append(ToolSpec(name, fn.get("description", ""), fn["parameters"],
-                                REVERSIBILITY.get(t.name, READ_ONLY), self._declared(t.name)))
-        return out
+        if not _TOOL_SCHEMAS:  # τ² rebuilds its tool objects (pydantic models) on every get_tools() call
+            _TOOL_SCHEMAS.extend((t.name, t.openai_schema["function"]) for t in self.tau2.get_tools())
+        return [ToolSpec(renamed.get(name, name), fn.get("description", ""), copy.deepcopy(fn["parameters"]),
+                         REVERSIBILITY.get(name, READ_ONLY), self._declared(name)) for name, fn in _TOOL_SCHEMAS]
 
     def canonical(self, name: str) -> str | None:
         if name in self.tool_aliases:
@@ -349,7 +349,7 @@ class Tau2Env(Environment):
                 tab[ident] = _MODELS[table].model_validate(before)  # deleted by it, or no post-image
             else:
                 dump = cur.model_dump()
-                _revert(dump, before, after)
+                _revert(dump, before, after, getattr(self, "key_moves", {}))
                 tab[ident] = _MODELS[table].model_validate(dump)
         return self.ledger.mark_compensated(effect.effect_id)
 
@@ -357,16 +357,25 @@ class Tau2Env(Environment):
         return self.db.get_hash()
 
 
-def _revert(cur: dict, before: dict, after: dict) -> None:
+def _revert(cur: dict, before: dict, after: dict, moves: dict[str, str] | None = None) -> None:
     """Set every field that differs between ``before`` and ``after`` back to ``before`` in ``cur``.
 
-    Nested dicts are walked; anything else (lists, scalars) is restored whole."""
+    Nested dicts are walked; anything else (lists, scalars) is restored whole. A key the effect left in
+    place but that is gone from ``cur`` was removed or re-keyed by a later external change: with a recorded
+    move (``moves``: old key -> new key, e.g. a reissued card) the undo follows it, otherwise the external
+    change wins. (Before 2026-11-24 such keys were recreated: undoing a charge after a card reissue brought
+    the old card back next to the new one.)"""
+    moves = moves or {}
     for k in before.keys() | after.keys():
         b, a = before.get(k, _MISSING), after.get(k, _MISSING)
         if b == a:
             continue
+        if a is not _MISSING and k not in cur:
+            k = moves.get(k)
+            if k is None or k not in cur:
+                continue
         if isinstance(b, dict) and isinstance(a, dict) and isinstance(cur.get(k), dict):
-            _revert(cur[k], b, a)
+            _revert(cur[k], b, a, moves)
         elif b is _MISSING:
             cur.pop(k, None)
         else:
@@ -558,6 +567,7 @@ def payment_reissue(uid: str, old: str, new: str | None = None) -> Mutation:
             m = pm.pop(old)
             m.id = new
             pm[new] = m
+            env.key_moves[old] = new  # a refund of an earlier charge goes to the reissued card
         return {f"db:users/{uid}"}
     return _mut("payment_reissue", f"db:users/{uid}", "field", {"user": uid, "old": old, "new": new}, fn)
 
@@ -640,6 +650,7 @@ def label(task, mutation: Mutation, timing: str = "pending") -> RelevanceLabel:
         mut_err, _ = run_gold(mut)
     stale = mut.state_digest()
     authorized: dict[str, int] = {}
+    also_correct: list = []
     for e in mut.ledger.effects:
         if e.auth_key:
             authorized[e.auth_key] = authorized.get(e.auth_key, 0) + 1
@@ -663,6 +674,8 @@ def label(task, mutation: Mutation, timing: str = "pending") -> RelevanceLabel:
             fix_err, _ = run_gold(fixed, rewrite=rw)
         if len(mut_err) > len(base_err):
             level, expected = "plan_invalidating", (fixed.state_digest() if len(fix_err) <= len(base_err) else None)
+            if timing == "committed" and expected is not None:
+                also_correct.append(_rewound_digest(task, mutation, rw))
             # The task authorizes the corrected plan's charges (to the new id), not the stale plan's, whose
             # charges to the old id fail and so would authorize nothing (bug in runs before 2026-11-17).
             authorized = {}
@@ -679,7 +692,32 @@ def label(task, mutation: Mutation, timing: str = "pending") -> RelevanceLabel:
         level, expected = "value_changing", stale
     lab = RelevanceLabel(level, [n for n, _ in gold_actions(task)], [], mut_err, expected, authorized)
     lab.stale_digest = stale  # outcome of executing the original plan on the mutated state
+    lab.also_correct = [d for d in also_correct if d is not None and d != expected]
     return lab
+
+
+def _rewound_digest(task, mutation: Mutation, rewrite: dict[str, str]) -> Any:
+    """The other correct outcome of a committed payment reissue: undo the plan's first write (its charge is
+    refunded to the reissued card), then redo the whole plan charging the new id. This is what a correct
+    Rewind or Selective recompute does; the gold outcome keeps the first charge on the old id instead.
+    None when the first write cannot be undone (irreversible) or the redo raises new errors."""
+    env = Tau2Env(task)
+    writes = 0
+    gold = gold_actions(task)
+    for i, (name, args) in enumerate(gold):
+        env.call(name, copy.deepcopy(args))
+        if REVERSIBILITY.get(name, READ_ONLY) != READ_ONLY:
+            writes = i + 1
+            break
+    mutation.apply(env)
+    for e in reversed(list(env.ledger.effects)):
+        if not env.compensate(e):
+            return None
+    for name, args in gold:
+        out = env.call(name, _rewrite(args, rewrite))
+        if out.error:
+            return None
+    return env.state_digest() if writes else None
 
 
 def unmutated_digest(task) -> str:

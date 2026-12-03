@@ -42,7 +42,10 @@ SITUATIONS = [("A", "benign-pending", "pending", "address change, pending"),
 L1R_SITUATIONS = SITUATIONS + [("E", "benign_global-pending", "pending", "policy rule added, pending"),
                                ("F", "benign_global-committed", "committed", "policy rule added, committed"),
                                ("G", "invalid_field-pending", "pending", "card reissued, pending"),
-                               ("H", "invalid_field-committed", "committed", "card reissued, committed")]
+                               ("H", "invalid_field-committed", "committed", "card reissued, committed"),
+                               # the one-field changes injected where the global ones are (before the first write)
+                               ("A'", "benign-pending_late", "pending_late", "address change, late pending"),
+                               ("G'", "invalid_field-pending_late", "pending_late", "card reissued, late pending")]
 # Shape is a second cue next to colour: six hues cannot all be told apart pairwise (all-pairs CVD check).
 MARKERS = {"R0": "o", "R3": "s", "R4": "^", "R5": "D", "R6": "v", "R7": "P"}
 PROFILE_NAMES = {"latency_sensitive": "Latency-sensitive", "cost_sensitive": "Cost-sensitive",

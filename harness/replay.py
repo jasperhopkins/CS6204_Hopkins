@@ -22,7 +22,7 @@ from envs.mutations import Mutation
 from harness.actions import Coordinator, DetectionConfig, Fork, compact_context
 from harness.agent import Agent, EpisodeState
 
-TIMINGS = ("pending", "committed", "in_flight")
+TIMINGS = ("pending", "pending_late", "committed", "in_flight")
 
 
 @dataclass
@@ -60,6 +60,9 @@ def injection_step(rec: Recording, mutation: Mutation, timing: str) -> int | Non
 
     pending:   after the target has been read (or after the last read if it never is),
                before the first effect is committed
+    pending_late: just before the first effect, whatever the target. Global changes (policy, tool registry)
+               are always injected there, so this puts one-field changes at the same depth and keeps
+               locality (C1) from being confounded with how much of the episode is left
     committed: right after the first effect is committed
     in_flight: systems family only (needs a live, concurrent injector)
     """
@@ -72,6 +75,9 @@ def injection_step(rec: Recording, mutation: Mutation, timing: str) -> int | Non
         else:
             reads = [k for k in rec.read_steps(mutation.target) if 0 < k < horizon]
             k = reads[0] if reads else horizon - 1
+        return k if 1 <= k < last else None
+    if timing == "pending_late":
+        k = (effects[0] if effects else last) - 1
         return k if 1 <= k < last else None
     if timing == "committed":
         return effects[0] if effects and effects[0] < last else None
