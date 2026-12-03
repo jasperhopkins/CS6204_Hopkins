@@ -28,6 +28,18 @@ except ImportError:
     HAVE_TAU2 = False
 
 
+# Quick mode (AGOS_QUICK=1, scripts/quick_tests.sh): every test still runs, but loops over airline tasks use
+# a representative sample instead of all 13-50 tasks: 7 = flight change on a credit card then irreversible
+# cancellations; 14 = cancellation then a booking paid by certificate; 17 = three writes on a gift card;
+# 8 = a single booking. The full suite remains the reference before any run or commit.
+QUICK = os.environ.get("AGOS_QUICK") == "1"
+QUICK_TASKS = ("7", "8", "14", "17")
+
+
+def sample(tasks):
+    return [t for t in tasks if t.id in QUICK_TASKS] if QUICK else list(tasks)
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -211,8 +223,29 @@ class RelevanceLocalityCells(unittest.TestCase):
     def test_l1r_cells_cover_both_corners_and_keep_l1_keys(self):
         from experiments.local_pilot import L1_CONFIGS, L1R_CONFIGS
         self.assertEqual(len(L1R_CONFIGS), len(set(L1R_CONFIGS)))
-        self.assertEqual(L1R_CONFIGS[-4:], L1_CONFIGS)  # identical kinds, so L1 arms are reusable twins
+        self.assertEqual(L1R_CONFIGS[4:8], L1_CONFIGS)  # identical kinds, so L1 arms are reusable twins
         self.assertEqual(L1R_CONFIGS[0][0], "benign_global")
+        self.assertEqual({t for _, t in L1R_CONFIGS[8:]}, {"pending_late"})
+
+    def test_pending_late_injects_before_first_effect_whatever_the_target(self):
+        from types import SimpleNamespace
+
+        from harness.replay import injection_step
+        from harness.versioning import ResourceVersion
+
+        def st(reads):
+            obs = SimpleNamespace(read_set=[ResourceVersion.of(k, 1) for k in reads])
+            return SimpleNamespace(ctx=SimpleNamespace(observations=lambda: [obs]))
+        # steps 0..9; the user record is read at step 2; the first effect is at step 7
+        rec = SimpleNamespace(checkpoints=[st(["db:users/u"] if k >= 2 else []) for k in range(10)],
+                              effect_steps=lambda: [7])
+        rec.read_steps = lambda key: [k for k in range(10) if k >= 2]
+        field = SimpleNamespace(target="db:users/u")
+        glob = SimpleNamespace(target="policy:main")
+        self.assertEqual(injection_step(rec, field, "pending"), 2)
+        self.assertEqual(injection_step(rec, field, "pending_late"), 6)
+        self.assertEqual(injection_step(rec, glob, "pending"), 6)
+        self.assertEqual(injection_step(rec, glob, "pending_late"), 6)
 
     def test_row_after_a_torn_line_survives(self):
         import tempfile
@@ -251,7 +284,7 @@ class RelevanceLocalityCells(unittest.TestCase):
 class Tau2NewChanges(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tasks = [t for t in t2.get_tasks("base") if len(t2.write_tools(t)) > 1]
+        cls.tasks = sample(t for t in t2.get_tasks("base") if len(t2.write_tools(t)) > 1)
 
     def test_payment_reissue_breaks_with_known_answer(self):
         n = 0
@@ -270,7 +303,7 @@ class Tau2NewChanges(unittest.TestCase):
                 self.assertEqual(lab.authorized, t2.label(task, t2.user_address_change(tgt[0]), timing).authorized,
                                  (task.id, timing))
                 n += 1
-        self.assertGreaterEqual(n, 20)
+        self.assertGreaterEqual(n, 3 if QUICK else 20)
 
     def test_payment_reissue_after_last_use_is_harmless(self):
         task = t2.task_by_id("7")  # pays once (first write), then only cancels
@@ -299,6 +332,32 @@ class Tau2NewChanges(unittest.TestCase):
         self.assertTrue(depends_on(set(env.tool(name).declared_reads(args)), rep))
         self.assertIn("not found", env.call(name, args).error or "")
 
+    def test_undo_after_a_reissue_refunds_the_new_card(self):
+        """Rewind after a committed card reissue: the refund goes to the reissued card, the old card is not
+        brought back (bug before 2026-11-24), and undo + redo on the new id is scored as a success."""
+        task = t2.task_by_id("17")  # three writes on one gift card; the first can be undone
+        uid, pid = t2.payment_target(task, "committed")
+        m = t2.payment_reissue(uid, pid)
+        new = m.params["new"]
+        env = t2.Tau2Env(task)
+        start = env.db.users[uid].payment_methods[pid].amount
+        gold = t2.gold_actions(task)
+        first = next(i for i, (n, _) in enumerate(gold) if t2.REVERSIBILITY.get(n, t2.READ_ONLY) != t2.READ_ONLY)
+        for name, args in gold[:first + 1]:
+            env.call(name, args)
+        m.apply(env)
+        for e in reversed(list(env.ledger.effects)):
+            self.assertTrue(env.compensate(e))
+        pm = env.db.users[uid].payment_methods
+        self.assertNotIn(pid, pm)
+        self.assertEqual(pm[new].amount, start)
+        for name, args in gold:
+            self.assertIsNone(env.call(name, t2._rewrite(args, {pid: new})).error)
+        lab = t2.label(task, m, "committed")
+        self.assertNotEqual(env.state_digest(), lab.expected_digest)  # the gold path keeps the first charge
+        self.assertTrue(lab.is_success(env.state_digest()))
+        self.assertFalse(lab.is_success(lab.stale_digest))
+
     def test_irrelevant_rule_is_global_and_harmless(self):
         m = t2.policy_irrelevant_rule()
         self.assertEqual(m.locality, "global")
@@ -324,10 +383,65 @@ class Tau2NewChanges(unittest.TestCase):
         self.assertFalse(st2.proxy.check(st2.all_read_sets(), "field"))
 
 
+@unittest.skipUnless(HAVE_TAU2, "τ² not installed")
+class DetectionGate(unittest.TestCase):
+    """Harness confidence gate: every change operator, on every task, at every precision.
+
+    The policy-append bug (an added line never detected at field precision) slipped through because each
+    operator was tested on its own; this loops over all of them. For each mutation, the gold plan's reads
+    are made first: every changed resource that was read must be reported stale at every precision (the
+    predicate set to "relevant"), and nothing may be reported when the predicate says "irrelevant" or when
+    the changed resource was never read."""
+
+    @staticmethod
+    def mutations(task):
+        muts = list(t2.operators(task)) + [t2.policy_irrelevant_rule()]
+        for timing in ("pending", "committed"):
+            tgt = t2.payment_target(task, timing)
+            if tgt:
+                muts.append(t2.payment_reissue(*tgt))
+        return muts
+
+    def test_every_operator_is_detected_at_every_precision(self):
+        from harness.agent import Agent
+        from harness.proxy import PRECISIONS
+
+        seen = set()
+        for task in sample(t for t in t2.get_tasks("base") if t2.write_tools(t)):  # the pilot's task pool
+            uid = t2.task_user(task)
+            for m in self.mutations(task):
+                env = t2.Tau2Env(task)
+                st = Agent.start(env, "hi")
+                reads = list(st.all_read_sets())
+                calls = [(n, a) for n, a in t2.gold_actions(task)
+                         if t2.REVERSIBILITY.get(n, t2.READ_ONLY) == t2.READ_ONLY]
+                if uid:
+                    calls.append(("get_user_details", {"user_id": uid}))
+                for name, args in calls:
+                    reads += st.proxy.call(name, args)[2]
+                changed = m.apply(env, st.proxy)
+                read_keys = {v.key for v in reads}
+                for precision in PRECISIONS:
+                    rep = st.proxy.check(reads, precision, lambda *_a: True)
+                    for k in changed:
+                        if k in read_keys:
+                            self.assertIn(k, rep.stale, (task.id, m.op, precision))
+                            seen.add(m.op)
+                        else:
+                            self.assertNotIn(k, rep.stale, (task.id, m.op, precision))
+                    self.assertLessEqual(set(rep.stale), read_keys)
+                self.assertFalse(st.proxy.check(reads, "predicate", lambda *_a: False), (task.id, m.op))
+        # every operator the pilot uses was exercised on a resource the agent had read
+        expected = {"policy_append", "tool_rename", "user_address_change", "payment_reissue"}
+        if not QUICK:
+            expected |= {"flight_sold_out", "flight_price_up"}
+        self.assertLessEqual(expected, seen)
+
+
 class Tau2Adapter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tasks = [t for t in t2.get_tasks("base") if t2.write_tools(t)]
+        cls.tasks = sample(t for t in t2.get_tasks("base") if t2.write_tools(t))
 
     def test_gold_replay_matches_unmutated_digest_and_is_deterministic(self):
         task = self.tasks[0]
@@ -419,7 +533,7 @@ class Tau2Adapter(unittest.TestCase):
         from envs.base import ToolSpec  # noqa: F401
         from harness.ledger import READ_ONLY
 
-        for task in t2.get_tasks("base"):
+        for task in sample(t2.get_tasks("base")):
             env = t2.Tau2Env(task)
             proxy = ResourceProxy(env)
             for name, args in t2.gold_actions(task):

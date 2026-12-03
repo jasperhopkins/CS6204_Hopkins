@@ -48,6 +48,12 @@ class RelevanceLabel:
     expected_digest: Any  # digest after executing the post-mutation gold plan; None if unknown
     authorized: dict[str, int]
     stale_digest: Any = None  # digest if the original plan is executed on the mutated state
+    also_correct: list = field(default_factory=list)  # other digests that count as success (see tau2 label)
+
+    def is_success(self, digest: Any) -> bool | None:
+        if self.expected_digest is None:
+            return None
+        return digest == self.expected_digest or digest in self.also_correct
 
     @property
     def relevant(self) -> bool:
