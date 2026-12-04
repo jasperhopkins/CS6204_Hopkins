@@ -783,8 +783,9 @@ class Pilot:
         return out
 
     def stage_l1_small(self) -> dict:
+        # solved_first: arms on recordings that solved their task (the only ones analysed) run first
         return self.run_block("l1", "tau2", "agent-small", self.args.l1_tasks, L1_CONFIGS, CORE_ACTIONS,
-                              self.args.l1_seeds)
+                              self.args.l1_seeds, solved_first=True)
 
     def stage_l1_large(self) -> dict:
         if self.args.skip_large or not self.state["models"].get("agent-large"):
