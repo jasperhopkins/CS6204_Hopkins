@@ -78,7 +78,7 @@ CORE_ACTIONS = ("R0", "R3", "R4", "R5", "R6", "R7")
 # l2_small (the coding probe) is no longer scheduled: the coding environment was dropped from the study
 # on 2026-10-23. Its stage method is kept so older run directories still summarise.
 STAGES = ("preflight", "setup", "download", "select", "l3", "l0", "fidelity_small", "l1_small",
-          "l1_large", "fidelity_large", "l1x_large", "l1r_large", "summarize")
+          "l1_large", "fidelity_large", "l1x_large", "l1r_large", "l1xr_large", "summarize")
 CRITICAL = {"preflight", "setup", "download", "select"}
 RUNTIME_SPECS = {"sglang": os.environ.get("AGOS_SGLANG_SPEC", "sglang==0.5.21"),
                  "vllm": os.environ.get("AGOS_VLLM_SPEC", "vllm==0.31.0")}
@@ -103,6 +103,16 @@ def l1x_cells() -> list[tuple[str, str, str, str, str]]:
               for p in ("resource", "predicate")]
     cells += [(k, t, a, tr, prec) for k, t in L1_CONFIGS for a in ("R3", "R5") for tr in ("push", "checkpoint_commit")]
     return cells
+
+
+def l1xr_cells() -> list[tuple[str, str, str, str, str]]:
+    """Extension on the L1r recordings (2026-12-04): the L1x cells (block l1x) on every solved 9B recording
+    that L1r branches, so findings 6 (lazy checking) and 8 (the notice) rest on ~13 recordings instead of 4;
+    then silent update, diff-only append and escalation (R2, R4d, R8) on the breaking one-field change
+    (card reissue, G/H), last so a run cut short still has the L1x cells."""
+    trig, prec = DEFAULT_DETECTION
+    return l1x_cells() + [("invalid_field", t, a, trig, prec) for t in ("pending", "committed")
+                          for a in ("R2", "R4d", "R8")]
 
 
 # L1r (2026-11-13): relevance x locality. L1 confounds them (harmless = one field, breaking = global), so
@@ -808,6 +818,14 @@ class Pilot:
         return self.run_block("l1r", "tau2", "agent-large", self.args.l1r_tasks, [], CORE_ACTIONS,
                               self.args.l1r_seeds, rec_block="l1", cells=cells,
                               solved_per_task=self.args.l1r_per_task, reuse_block="l1")
+
+    def stage_l1xr_large(self) -> dict:
+        """The extension cells (l1xr_cells) on the recordings L1r branches (same screen: up to two solved per
+        task). Rows go to block l1x; arms already run there (the four solved L1 recordings) are skipped."""
+        if self.args.skip_large or not self.state["models"].get("agent-large"):
+            return {"skipped": True}
+        return self.run_block("l1x", "tau2", "agent-large", self.args.l1r_tasks, [], (), self.args.l1r_seeds,
+                              rec_block="l1", cells=l1xr_cells(), solved_per_task=self.args.l1r_per_task)
 
     def stage_l2_small(self) -> dict:
         return self.run_block("l2", "coding", "agent-small", 5, L0_CONFIGS, CORE_ACTIONS, 1)

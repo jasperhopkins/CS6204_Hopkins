@@ -218,6 +218,17 @@ class ExtensionCells(unittest.TestCase):
         self.assertFalse(l1 & set(cells))
         self.assertEqual(len(cells), 36)
 
+    def test_l1xr_cells_extend_l1x_and_never_repeat_an_l1r_arm(self):
+        from experiments.local_pilot import (CORE_ACTIONS, DEFAULT_DETECTION, L1R_CONFIGS, STAGES, l1x_cells,
+                                             l1xr_cells)
+        cells = l1xr_cells()
+        self.assertEqual(cells[:36], l1x_cells())  # same keys, so the L1x arms already run are skipped
+        self.assertEqual(len(cells), len(set(cells)))
+        l1r = {(k, t, a, *DEFAULT_DETECTION) for k, t in L1R_CONFIGS for a in CORE_ACTIONS}
+        self.assertFalse(l1r & set(cells))
+        self.assertIn("l1xr_large", STAGES)
+        self.assertLess(STAGES.index("l1xr_large"), STAGES.index("summarize"))
+
 
 class RelevanceLocalityCells(unittest.TestCase):
     def test_l1r_cells_cover_both_corners_and_keep_l1_keys(self):
@@ -381,6 +392,19 @@ class Tau2NewChanges(unittest.TestCase):
         # and nothing is stale without a change
         st2 = Agent.start(t2.Tau2Env(self.tasks[0]), "hi")
         self.assertFalse(st2.proxy.check(st2.all_read_sets(), "field"))
+
+
+@unittest.skipUnless(HAVE_TAU2, "τ² not installed")
+class Tau2FormerTool(unittest.TestCase):
+    def test_renamed_write_tool_keeps_its_reversibility_under_the_old_name(self):
+        from harness.ledger import READ_ONLY
+        env = t2.Tau2Env(t2.task_by_id("17"))
+        t2.tool_rename("update_reservation_flights").apply(env)
+        self.assertIsNone(env.tool("update_reservation_flights"))
+        old = env.former_tool("update_reservation_flights")
+        self.assertEqual(old.name, "update_reservation_flights")
+        self.assertNotEqual(old.reversibility, READ_ONLY)
+        self.assertIsNone(env.former_tool("get_user_details"))
 
 
 @unittest.skipUnless(HAVE_TAU2, "τ² not installed")

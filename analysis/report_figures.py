@@ -78,17 +78,22 @@ def panel(ax, rows: list[dict]) -> None:
 
 
 def pareto(models: dict[str, dict[str, list[dict]]], path: Path) -> None:
-    fig, axes = plt.subplots(len(models), len(SITUATIONS), figsize=(7.0, 1.6 * len(models) + 0.55),
+    # At most 5 panels per row; more situations (L1r has 10) wrap onto further rows, each titled.
+    cols = min(len(SITUATIONS), 5)
+    per_model = -(-len(SITUATIONS) // cols)
+    nrows = len(models) * per_model
+    fig, axes = plt.subplots(nrows, cols, figsize=(7.0 if cols <= 4 else 8.5, 1.6 * nrows + 0.55 + 0.15 * (per_model > 1) * nrows),
                              squeeze=False, facecolor=SURFACE, sharey=True)
     for i, (model, sits) in enumerate(models.items()):
-        for j, (code, _, _, title) in enumerate(SITUATIONS):
-            ax = axes[i, j]
+        for k, (code, _, _, title) in enumerate(SITUATIONS):
+            row, j = i * per_model + k // cols, k % cols
+            ax = axes[row, j]
             panel(ax, sits[code])
-            if i == 0:
-                ax.set_title(f"{code}: {title}", fontsize=7, color=INK, loc="left")
+            if row == 0 or per_model > 1:
+                ax.set_title(f"{code}: {title}", fontsize=7 if cols <= 4 else 6.5, color=INK, loc="left")
             if j == 0:
                 ax.set_ylabel(f"{model}\nsuccess rate", fontsize=7, color=INK_2)
-            if i == len(models) - 1:
+            if row == nrows - 1:
                 ax.set_xlabel("tokens per episode (k)", fontsize=7, color=INK_2)
     acts = sorted({r["action"] for sits in models.values() for rs in sits.values() for r in rs})
     handles = [plt.Line2D([], [], marker=MARKERS[a], linestyle="", color=ACTION_COLORS[a], markersize=5,

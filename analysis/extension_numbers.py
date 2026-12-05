@@ -1,8 +1,9 @@
 """Numbers for the L1 extension (block l1x): restored strategies and the C6 / C7 sweeps.
 
-Each l1x arm branches from the same 9B L1 recording as the default-detection L1 arms, so the two files are
-joined: R3 and R5 at default detection (checkpoint_tool, field) come from l1.jsonl and serve as the reference
-level of each sweep. Writes a markdown file of per-situation tables (mean success, tokens, steps after the change,
+Each l1x arm branches from the same 9B recording as a default-detection arm in L1 or L1r, so the files are
+joined per recording: R0/R3/R4/R5 at default detection (checkpoint_tool, field) come from l1.jsonl and the
+rescored L1r file (annotated/l1r.jsonl if present) and R3/R5 serve as the reference level of each sweep. Since
+2026-12-04 l1x also covers the 13 L1r recordings (stage l1xr_large) and the card reissue (G, H). Writes a markdown file of per-situation tables (mean success, tokens, steps after the change,
 detections), using only arms from recordings that solved their task unless --all-baselines.
 
     .venv/bin/python -m analysis.extension_numbers runs/local_pilot/current --out report/figures/extension.md
@@ -17,7 +18,7 @@ import numpy as np
 
 from analysis import regime
 from analysis.pilot_figures import ci, task_bootstrap, total_tokens
-from analysis.report_figures import SITUATIONS
+from analysis.report_figures import L1R_SITUATIONS
 
 MODEL = "qwen3.5-9b-gptq4"
 
@@ -46,17 +47,22 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     res = Path(args.run_dir) / "results"
     solved = not args.all_baselines
-    ext = [r for r in regime.load(res / "l1x.jsonl", solved_baseline=solved) if r["model"] == MODEL]
+    ext = [r for r in regime.load(str(res / "l1x.jsonl"), solved_baseline=solved) if r["model"] == MODEL]
     tasks = {r["task"] for r in ext}
-    # reference arms: same recordings, default detection
-    ref = [r for r in regime.load(res / "l1.jsonl", solved_baseline=solved)
-           if r["model"] == MODEL and r["task"] in tasks]
+    recs = {(r["task"], r["seed"]) for r in ext}
+    # reference arms: same recordings, default detection (L1r reuses L1's identical arms, so no duplicates)
+    l1r = Path(args.run_dir) / "annotated" / "l1r.jsonl"
+    l1r = l1r if l1r.exists() else res / "l1r.jsonl"
+    ref_files = ",".join(str(p) for p in (res / "l1.jsonl", l1r) if p.exists())
+    ref = [r for r in regime.load(ref_files, solved_baseline=solved)
+           if r["model"] == MODEL and (r["task"], r["seed"]) in recs
+           and (r["C6_trigger"], r["C7_precision"]) == ("checkpoint_tool", "field")]
 
     label = lambda r: f"{r['action']} {r['C6_trigger']}/{r['C7_precision']}"  # noqa: E731
     out = [f"# L1 extension ({MODEL}; {'solved recordings only' if solved else 'all recordings'})", "",
-           f"extension arms: {len(ext)} on {len(tasks)} tasks", ""]
-    for code, rel, tim, title in SITUATIONS:
-        in_sit = lambda r: r["C2_relevance"] == rel and r["C3_timing"] == tim  # noqa: E731
+           f"extension arms: {len(ext)} on {len(tasks)} tasks, {len(recs)} recordings", ""]
+    for code, cid, _tim, title in L1R_SITUATIONS:
+        in_sit = lambda r, cid=cid: r["config_id"] == cid  # noqa: E731
         e = [r for r in ext if in_sit(r)]
         if not e:
             continue
