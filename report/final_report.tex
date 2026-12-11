@@ -86,8 +86,9 @@ revision, with 31--44\% fewer model calls than recomputing every later step; our
 free-form conversation. AgentRewind~\citep{agentrewind} rewinds context and workspace together but cannot undo outside
 effects, and Zhang and Liu~\citep{recoverability} argue that recovery should be an explicit decision.
 
-\paragraph{When a change matters.} Zheng et al.~\citep{staleunsafe} find that freshness-based guards blocked 92--95\%
-of harmless changes, while a guard checking whether the action's condition still held blocked none.
+\paragraph{When a change matters.} Zheng et al.~\citep{staleunsafe} find that version-based guards blocked 80--100\%
+of harmless changes in a PostgreSQL benchmark, while a guard checking whether the action's condition still held
+blocked none.
 PlanFence~\citep{planfence} shows that fresh data is not enough when the \emph{plan} is stale. STALE~\citep{stale}
 finds that updated evidence often reaches the model but does not govern its answers, and Zhang et
 al.~\citep{maskingstale} find that hiding stale observations helps only in some regimes.
