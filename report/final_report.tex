@@ -13,6 +13,7 @@
 \usepackage{xcolor}
 \usepackage{enumitem}
 \usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={When an AI Agent's Information Goes Out of Date: Which Recovery Strategy Works Best, and When?},pdfauthor={Jasper Hopkins}}
 \usepackage[numbers,sort&compress]{natbib}
 
 \setlist{nosep,leftmargin=*}
@@ -35,8 +36,8 @@ An AI agent acts on a transcript of what it has seen, but the world can change u
 cards are reissued, tools are renamed. We built a benchmark that injects one controlled change into recorded runs of
 the $\tau^2$-bench airline domain, continues each run once per recovery strategy (ignore the change, patch the
 transcript, redo the affected steps, rewind, or run two copies), and scores every continuation on correctness,
-latency, wasted compute, context size and risk. Across about 4,500 continuations on four open-weight models, from 4B
-to 120B parameters, four results hold for every model. \textbf{Whether a change matters depends on whether it breaks
+latency, wasted compute, context size and risk. Across about 4,500 continuations on four open-weight models, from a 4B
+model on a laptop to two far larger hosted models, four results hold for every model. \textbf{Whether a change matters depends on whether it breaks
 the plan, not on how much it changes}: ignoring a breaking change costs 42--69 points of success, while a harmless
 change costs about the same whether it touches one field or the whole system. \textbf{Every repair beats ignoring a
 breaking change}, by 25--88 points. \textbf{Rewinding after the agent has acted is the weakest repair}, and
@@ -270,7 +271,7 @@ checks but 77\% for DeepSeek, because the hosted service batches requests; every
 saved state, so this adds noise, not bias.
 
 \paragraph{Transcript audit.} We checked invariants over all 1,475 local arms (one change per arm; every strategy left
-its expected trace; no escalated arm scored a success) and read 28 transcripts in full, all correctly labelled, graded
+its expected trace; no escalated arm scored a success) and read 28 transcripts in full, all correctly labeled, graded
 and repaired. The audit found one bug: the lazy check (C6) did not treat a call to a renamed write tool as a write.
 We fixed it and reran the 74 affected arms, which removed a midpoint finding (Section~\ref{sec:extension}). Known,
 explained effects: Rewind and Selective recompute cannot undo a cancellation; on one long task, strategies that add
@@ -453,7 +454,7 @@ detected, not that none exists.}\label{tab:negative}
 
 \paragraph{Why the situation-based rule fails.} RQ1a is answered yes and RQ1b no, and the two are consistent. The rule
 is even told whether the change breaks the plan, which a deployed system would have to estimate. But for a left-out
-situation it must borrow its neighbours' winner, and when that winner does not carry over the loss is large, while a
+situation it must borrow its neighbors' winner, and when that winner does not carry over the loss is large, while a
 fixed light repair is never far from the best: after a harmless change it costs only a few thousand tokens. The
 stronger the model, the cheaper an unneeded repair, so the worse the rule does by comparison.
 
@@ -481,7 +482,7 @@ every variable's effect was not run.
 % =====================================================================================
 \section{Conclusion}
 
-Answers to the research questions, across four open-weight models from 4B to 120B parameters:
+Answers to the research questions, across four open-weight models from 4B parameters to roughly 760B:
 \begin{itemize}
 \item \textbf{RQ1a} (does the best strategy depend on the situation?): yes, mainly on whether the change breaks the plan.
 \item \textbf{RQ1b} (does choosing by situation beat one fixed strategy?): no, for any model.
@@ -507,7 +508,7 @@ glad to discuss any of it at length.
 \paragraph{What I had to fix.}
 \begin{itemize}
 \item \textbf{Harness bugs.} (1) Relevance labels first ignored when a change was injected, so some harmless changes
-  were labelled breaking; labels were made timing-aware and the pilot data relabelled. (2) Empty agent turns could
+  were labeled breaking; labels were made timing-aware and the pilot data relabeled. (2) Empty agent turns could
   reach the customer; a fallback was added and the remaining such arms are excluded. (3) For the card reissue, the
   label accepted only one correct outcome, and undoing a charge recreated the old card; arms were rescored and the
   affected ones rerun. (4) The lazy check missed calls to a renamed tool (Section~\ref{sec:built}); 74 arms were rerun
