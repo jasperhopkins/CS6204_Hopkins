@@ -1,4 +1,4 @@
-"""Minimal coding environment for the local pilot's E1 probe (PLAN.md §9A.3, block L2).
+"""Minimal coding environment for the local pilot's E1 probe (docs/PLAN.md §9A.3, block L2).
 
 The workspace is an in-memory file tree, materialised to a temporary
 directory only when tests run, so snapshots are cheap dict copies. Tools:

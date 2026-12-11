@@ -1,0 +1,524 @@
+% Final report: CS6204, stale-context recovery for LLM agents.
+% Same layout as the midpoint report (main.tex). Numbers: report/figures/final/ (README lists every command).
+% Repository: https://github.com/jasperhopkins/cs_6204_final_project
+% Conference-style paper. Page limit: 10--12 pages excluding references. Build: tectonic final_report.tex
+\documentclass[11pt]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage[numbers,sort&compress]{natbib}
+
+\setlist{nosep,leftmargin=*}
+\renewcommand{\topfraction}{0.9}\renewcommand{\bottomfraction}{0.8}\renewcommand{\textfraction}{0.1}
+\renewcommand{\floatpagefraction}{0.8}\setcounter{topnumber}{3}\setcounter{totalnumber}{4}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\sig}[1]{\textbf{#1}}
+
+\title{When an AI Agent's Information Goes Out of Date:\\
+       Which Recovery Strategy Works Best, and When?}
+\author{Jasper Hopkins\\ Virginia Tech, CS6204\\ \small Code and data: \url{https://github.com/jasperhopkins/cs_6204_final_project}}
+\date{December 11, 2026}
+
+\begin{document}
+\maketitle
+
+% =====================================================================================
+\begin{abstract}
+An AI agent acts on a transcript of what it has seen, but the world can change underneath it: records are edited,
+cards are reissued, tools are renamed. We built a benchmark that injects one controlled change into recorded runs of
+the $\tau^2$-bench airline domain, continues each run once per recovery strategy (ignore the change, patch the
+transcript, redo the affected steps, rewind, or run two copies), and scores every continuation on correctness,
+latency, wasted compute, context size and risk. Across about 4,500 continuations on four open-weight models, from 4B
+to 120B parameters, four results hold for every model. \textbf{Whether a change matters depends on whether it breaks
+the plan, not on how much it changes}: ignoring a breaking change costs 42--69 points of success, while a harmless
+change costs about the same whether it touches one field or the whole system. \textbf{Every repair beats ignoring a
+breaking change}, by 25--88 points. \textbf{Rewinding after the agent has acted is the weakest repair}, and
+\textbf{running two copies never pays for its cost}. The lightest repairs, which tell the agent what changed, are at
+or near the top everywhere. Our central hypothesis was not supported: a rule that picks the strategy by situation
+never reliably beat always using one light repair, and for the strongest model it did worse. We report this and the
+other negative results in full.
+\end{abstract}
+
+% =====================================================================================
+\section{Introduction}
+
+An \emph{AI agent} is a large language model (LLM) given \emph{tools}, functions it can call to look things up or
+change things (``get this customer's record'', ``book this flight''). Everything the agent knows lives in its
+\emph{context}: a running transcript of the conversation, every tool result, and its rules. That transcript is a
+snapshot, but the world keeps moving: another employee edits a record, a bank reissues a card, a tool is renamed.
+Caches and databases have handled stale copies for decades, but agents raise three new difficulties. \textbf{The
+stale value has already shaped the reasoning}, so swapping in the new value does not undo conclusions drawn from the
+old one. \textbf{Most changes do not matter}, and reacting to every change wastes computation and invites new
+mistakes. \textbf{The agent may already have acted}, so recovering may mean undoing real bookings or charges, which
+can itself go wrong, for example by refunding twice.
+
+A system that notices a change can respond in several reasonable ways. It can ignore the change, quietly patch the
+transcript, warn the agent, redo only the affected steps, rewind and start over, run two versions in parallel, or
+hand the case to a human. Each trades correctness against speed, cost and risk differently. We ask: \textbf{is one
+recovery strategy best, or does the right choice depend on the situation and on what the agent's operator cares
+about?}
+
+This paper makes four contributions.
+\begin{itemize}
+\item \textbf{A benchmark design} that separates \emph{when} to check for changes from \emph{how} to recover, with
+  ten situations that separate whether a change matters from how much it changes (Sections~\ref{sec:design},~\ref{sec:ran}).
+\item \textbf{A validated test harness} on $\tau^2$-bench, with automatic labels for which changes matter
+  (Section~\ref{sec:built}).
+\item \textbf{Results on four open-weight models}: paired tests, a map of the best strategy per situation, and a
+  test of whether that map beats one fixed strategy (Section~\ref{sec:results}).
+\item \textbf{Negative and null results} (Section~\ref{sec:negative}), including three of our own midpoint findings
+  that did not survive.
+\end{itemize}
+
+% =====================================================================================
+\section{Related work}
+
+\paragraph{Recovery after a change.}
+REVISE~\citep{revise}, the closest prior system, recomputes only the steps of a graph workflow that depend on a
+revision, with 31--44\% fewer model calls than recomputing every later step; our Selective recompute adapts it to a
+free-form conversation. AgentRewind~\citep{agentrewind} rewinds context and workspace together but cannot undo outside
+effects, and Zhang and Liu~\citep{recoverability} argue that recovery should be an explicit decision.
+
+\paragraph{When a change matters.} Zheng et al.~\citep{staleunsafe} find that freshness-based guards blocked 92--95\%
+of harmless changes, while a guard checking whether the action's condition still held blocked none.
+PlanFence~\citep{planfence} shows that fresh data is not enough when the \emph{plan} is stale. STALE~\citep{stale}
+finds that updated evidence often reaches the model but does not govern its answers, and Zhang et
+al.~\citep{maskingstale} find that hiding stale observations helps only in some regimes.
+
+\paragraph{Undoing actions; testbed.} Compensation~\citep{sagallm} and effect buffering~\citep{atomix} let agents undo
+or delay effects; ACRFence~\citep{acrfence} shows restoring a checkpoint can duplicate payments; our risk score borrows
+per-authorization use counts from Xu et al.~\citep{caplease}. Our Fork applies speculative
+execution~\citep{specactions,specexec} to recovery. We build on $\tau^2$-bench~\citep{tau2}, whose airline domain comes
+from $\tau$-bench~\citep{taubench}. To our knowledge, no prior work compares a broad set of recovery strategies across
+controlled situations and model sizes, under explicit operator priorities, and tests whether choosing by situation
+beats one fixed strategy.
+
+% =====================================================================================
+\section{Benchmark design}\label{sec:design}
+
+\subsection{How one experiment works}
+
+All experiments use the airline domain of $\tau^2$-bench. A simulated customer, played by an LLM with written
+instructions, asks the agent for something like ``change my flight to next Tuesday and use my gift card''. The agent
+has fourteen tools, some of which change the airline's database, and must follow a written policy. A task is solved if
+the database ends in the state the known correct solution would leave. \textbf{Record}: run the agent once with
+nothing unusual happening, saving every step. \textbf{Inject}: at a chosen step, change one thing in the world (a
+database field, a tool's name, a policy rule). \textbf{Branch}: continue the run from that point once per recovery
+strategy; each continuation is an \emph{arm}. \textbf{Score}: grade every arm (Section~\ref{sec:scoring}). Every arm
+continues from exactly the same state, so differences between arms are caused by the strategy.
+
+\subsection{Configuration variables and strategies}
+
+We describe each situation by \emph{configuration variables} (Table~\ref{tab:config}). Some describe the change;
+others describe the \emph{change monitor}, the part of our harness that records the version of everything the agent
+reads and later checks whether it has changed. When a check finds a change, the harness holds back the action the
+agent was about to take, since it was decided on stale information, and applies one of the strategies in
+Table~\ref{tab:actions}. R0 and R3--R7 form the core set; R2, R4d and R8 were run in an extension.
+
+\begin{table}[t]\centering\small
+\begin{tabularx}{\linewidth}{@{}l l Y@{}}\toprule
+ & Variable & Levels, with an airline example\\\midrule
+C1 & Locality & one field (a customer's city, a saved card's id) / global (a policy rule, a tool's name)\\
+C2 & Relevance & harmless / breaks the plan. Labeled automatically: a change is harmless if replaying the correct
+  solution from the injection point still succeeds.\\
+C3 & Timing & \emph{pending}: after the agent read the data, before its first database change / \emph{committed}:
+  right after it\\
+C4 & Reversibility & whether the agent's next database change can be undone (a booking) or not (a cancellation)\\
+C6 & When to check & immediately / before every tool call (default) / lazily: before a tool call that changes
+  something, and at the end\\
+C7 & How precisely & any change to the record / changes to fields the agent saw (default) / changes that break a
+  stated condition\\
+C5 & Operator profile & latency-sensitive / cost-sensitive / safety-critical. Applied only when scoring.\\\bottomrule
+\end{tabularx}
+\caption{Configuration variables. Each run has one change. The dependency record (C8) is fixed to each tool's
+declaration and history is never compressed (C9); the model (C11) is in Section~\ref{sec:models}.}\label{tab:config}
+\end{table}
+
+\begin{table}[t]\centering\small
+\begin{tabularx}{\linewidth}{@{}l l Y@{}}\toprule
+ & Strategy & What it does when the customer's record changed under the agent\\\midrule
+R0 & Ignore & Nothing; the agent carries on. Shows the cost of staleness itself.\\
+R2 & Silent update & Overwrites the old record in the transcript without telling the agent.\\
+R3 & Replace and flag & Overwrites the old record and adds a notice: ``outside data changed; re-check decisions based
+  on it.''\\
+R4 & Append and reason & Keeps the old record and adds the new one beside it for the agent to reconcile (R4d: adds only
+  the changed fields).\\
+R5 & Selective recompute & Refreshes the record, then removes (and if needed undoes) only the later steps that used
+  the changed data.\\
+R6 & Rewind & Returns to just before the agent first read the record, undoing every action since.\\
+R7 & Fork & One copy continues as if nothing happened, another runs R3; actions are held until one copy is kept.
+  The choice uses the true relevance label, so Fork's results are an upper bound.\\
+R8 & Escalate & Stops and hands the case to a human.\\\bottomrule
+\end{tabularx}
+\caption{Recovery strategies.}\label{tab:actions}
+\end{table}
+
+\subsection{How strategies are scored and compared}\label{sec:scoring}
+
+Every arm receives five scores: \textbf{correctness} (right final database state), \textbf{latency} (agent steps after
+the change), \textbf{wasted compute} (tokens spent on discarded work, such as a rewound stretch or a discarded fork),
+\textbf{context footprint} (transcript size), and \textbf{authorization risk} (duplicated or unauthorized real-world
+effects, such as a second refund). Operators weigh these differently, so we define three \emph{profiles} as sets of
+weights (Table~\ref{tab:profiles}), fixed at the midpoint before any data reported here were collected. After dividing
+each score by its interquartile range across runs, an arm's \emph{utility} is its weighted correctness minus its
+weighted costs, minus a flat penalty if it escalates. For each situation and profile, the strategy with the highest
+average utility wins; the table of winners is the \emph{regime map}, and P(best) is the share of task-level bootstrap
+resamples in which the winner stays best.
+
+\begin{table}[t]\centering\small
+  \begin{tabular}{@{}lcccccc@{}}\toprule
+    Profile & Correctness & Latency & Waste & Footprint & Risk & Escalation penalty\\\midrule
+    Latency-sensitive & 3.0 & \textbf{1.0} & 0.2 & 0.2 & 1.0 & 2.0\\
+    Cost-sensitive & 3.0 & 0.2 & \textbf{1.0} & 0.5 & 1.0 & 1.0\\
+    Safety-critical & 3.0 & 0.1 & 0.1 & 0.1 & \textbf{10.0} & 0.5\\\bottomrule
+  \end{tabular}
+  \caption{Operator profiles (C5): weights on each score, unchanged since the midpoint report.}\label{tab:profiles}
+\end{table}
+
+\paragraph{Research questions.} \textbf{RQ1a}: under a fixed profile, does the winner change between situations?
+\textbf{RQ1b}: does a rule of at most two yes-or-no questions about the situation (``Has the agent already acted? Is the
+change to one field?''), fitted on all situations but one, beat the best fixed strategy on the one left out?
+Secondary: \textbf{RQ2}, how much a more precise or a later check (C6, C7) saves; \textbf{RQ3}, when Fork pays for
+itself; \textbf{RQ4}, whether larger models prefer different strategies. (RQ5, on the dependency record, was dropped:
+C8 was not varied.)
+
+% =====================================================================================
+\section{What we ran}\label{sec:ran}
+
+\subsection{Ten situations}\label{sec:situations}
+
+The midpoint pilot confounded two variables: its harmless change touched one field and its breaking change was
+global. The final design crosses relevance and locality with four changes (Table~\ref{tab:situations}): an
+\textbf{address change} that no task depends on; an \textbf{irrelevant policy rule} about pets; a \textbf{card reissue},
+where a card the plan still has to charge gets a new id, so charging the old id fails; and a \textbf{tool rename}, where
+a write tool the plan needs becomes \texttt{\ldots\_v2}. Each is injected before (pending) and after (committed) the
+agent's first database change. One-field changes are normally injected as soon as the agent reads the record, global
+ones just before the first database change; A$'$ and G$'$ inject one-field changes at that later point, so a locality
+comparison is not also a comparison of how much of the episode is left.
+
+\begin{table}[t]\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l l c c c@{}}\toprule
+ & Change & Relevance (C2) & Locality (C1) & Timing (C3)\\\midrule
+A / B & Customer's mailing address changed & harmless & one field & pending / committed\\
+E / F & Irrelevant policy rule added (pets) & harmless & global & pending / committed\\
+C / D & Write tool renamed & breaking & global & pending / committed\\
+G / H & Saved payment card reissued & breaking & one field & pending / committed\\
+A$'$ / G$'$ & Address change / card reissue, late & harmless / breaking & one field & late pending\\
+\bottomrule
+\end{tabular}
+\caption{The ten situations. ``Late'': at the point where global changes are injected, just before the first
+database change.}\label{tab:situations}
+\end{table}
+
+\subsection{Models, tasks and recordings}\label{sec:models}
+
+Only 13 of the 50 airline tasks change the database more than once, which a breaking change after the first change
+needs. Each model recorded each of them three times; arms branch only from recordings that solved their task with no
+change (otherwise no strategy is to blame), at most two per task (Table~\ref{tab:models}). \textbf{Qwen3.5-4B and
+-9B} (4-bit) ran on a laptop GPU (12\,GB) through vLLM, playing their own customer; the 4B ran only situations A--D.
+\textbf{gpt-oss-120b} and \textbf{DeepSeek-V4.1-Flash} ran on Virginia Tech's free ARC LLM service, both with
+DeepSeek-V4.1-Flash (low reasoning effort) as the customer. gpt-oss cannot play the customer: it appends $\tau^2$'s
+end-of-conversation marker to ordinary replies, ending episodes early. Two gpt-oss runs with itself as customer
+(2 and 8 of 39 recordings solved) were excluded for this reason.
+
+\begin{table}[t]\centering\small
+\begin{tabular}{@{}l l l c c c c@{}}\toprule
+Model & Where & Customer & \shortstack{Recordings\\solved} & \shortstack{Branched recordings\\(tasks)} &
+  \shortstack{Core\\arms} & \shortstack{Extension\\arms}\\\midrule
+Qwen3.5-4B & laptop & itself & 8 of 20 & 8 (6) & 192 & ---\\
+Qwen3.5-9B & laptop & itself & 14 of 39 & 13 (8) & 749 & 534\\
+gpt-oss-120b & ARC API & DeepSeek & 11 of 39 & 9 (6) & 510 & 366\\
+DeepSeek-V4.1-Flash & ARC API & itself & 20 of 39 & 16 (8) & 911 & 654\\\bottomrule
+\end{tabular}
+\caption{What each model contributed. Arms are those used in the analysis: from solved recordings, excluding arms in
+which an empty agent turn reached the customer. Including arms from unsolved recordings and the midpoint pilots,
+about 4,500 arms ran.}\label{tab:models}
+\end{table}
+
+\subsection{Extension and statistics}\label{sec:stats}
+
+\textbf{Extension.} On the branched recordings of the 9B, gpt-oss and DeepSeek we also ran silent update (R2), R4d and
+Escalate (R8) in A--D, G and H, and varied when (C6) and how precisely (C7) to check for Replace and flag and Selective
+recompute in A--D. \textbf{Statistics.} Intervals are 95\% bootstrap intervals over tasks. Paired comparisons use an
+exact sign-flip permutation test over tasks (primary) and an exact McNemar test on arm pairs (secondary), Holm-corrected
+within families. With six tasks the smallest permutation p-value is 1/64, so after correction for five comparisons
+the 4B and gpt-oss cannot reach 0.05 however large the effect; for them we report effect sizes and do not call results
+significant.
+
+% =====================================================================================
+\section{Implementation and validation}\label{sec:built}
+
+\paragraph{The harness.} The \emph{change monitor} stamps everything the agent reads with a version (a fingerprint of
+the record and of each field). The \emph{dependency record} links each later action to the data it used. The
+\emph{effect ledger} logs every change to the outside world with how to undo it, and counts duplicated effects. The
+\emph{replay engine} snapshots state so any step can be restored and branched. Runs are resumable; 74 automated tests
+cover the harness and the hosted-API client.
+
+\paragraph{Validity checks.} All four models passed every check: unparseable tool calls at most 1.0\% (limit 2\%); tool
+calls citing the data they relied on 93--100\% (limit 80\%); no arm errors; and replaying the effect ledger reproduced
+the database in every sampled arm. Resumed recordings reproduced the next action in 97\% (local) and 93\% (gpt-oss) of
+checks but 77\% for DeepSeek, because the hosted service batches requests; every arm still branches from the same
+saved state, so this adds noise, not bias.
+
+\paragraph{Transcript audit.} We checked invariants over all 1,475 local arms (one change per arm; every strategy left
+its expected trace; no escalated arm scored a success) and read 28 transcripts in full, all correctly labelled, graded
+and repaired. The audit found one bug: the lazy check (C6) did not treat a call to a renamed write tool as a write.
+We fixed it and reran the 74 affected arms, which removed a midpoint finding (Section~\ref{sec:extension}). Known,
+explained effects: Rewind and Selective recompute cannot undo a cancellation; on one long task, strategies that add
+steps hit the 40-step cap (excluding it changes no direction); and in 6 of 248 card-reissue arms the customer's
+script, which names the old card, led a cautious agent to fail.
+
+% =====================================================================================
+\section{Results}\label{sec:results}
+
+Figure~\ref{fig:models} shows each strategy's success on harmless and breaking changes for all four models, and
+Table~\ref{tab:pooled} gives the paired tests. Table~\ref{tab:means} adds the costs, and Table~\ref{tab:regime} the
+regime map.
+
+\begin{figure}[t]\centering
+\includegraphics[width=0.88\linewidth]{figures/final/model_comparison.pdf}
+\caption{Success by strategy on harmless and breaking changes, one point per model (left to right: 4B, 9B,
+gpt-oss-120b, DeepSeek-V4.1-Flash), with 95\% task-resampled intervals. Arms from solved recordings only. The 4B has
+situations A--D only (harmless: A, B; breaking: C, D).}\label{fig:models}
+\end{figure}
+
+\begin{table}[t]\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l l cccc@{}}\toprule
+Question & Comparison (left $-$ right, success points) & 4B & 9B & gpt-oss & DeepSeek\\\midrule
+Relevance & Ignore: harmless $-$ breaking & +69 (.13) & \sig{+61} (.008) & \sig{+64} (.031) & \sig{+42} (.008)\\
+Locality & Ignore, harmless: one field $-$ global & --- & $-$4 (1.0) & +4 (1.0) & $-$15 (.06)\\
+ & Ignore, breaking: one field $-$ global & --- & +25 (.06) & +21 (1.0) & \sig{+67} (.031)\\\midrule
+Repair vs & Replace and flag $-$ Ignore & +88 (.16) & \sig{+50} (.039) & +52 (.16) & \sig{+39} (.039)\\
+Ignore, & Append and reason $-$ Ignore & +75 (.19) & \sig{+55} (.047) & +60 (.16) & \sig{+39} (.039)\\
+breaking & Selective recompute $-$ Ignore & +75 (.19) & \sig{+42} (.039) & +38 (.16) & \sig{+26} (.039)\\
+ & Rewind $-$ Ignore & +75 (.19) & \sig{+25} (.047) & +38 (.16) & \sig{+26} (.039)\\
+ & Fork $-$ Ignore & +69 (.16) & \sig{+48} (.047) & +38 (.16) & \sig{+36} (.039)\\\midrule
+Rewind after & Replace and flag $-$ Rewind & +6 (1.0) & +27 (.09) & +42 (.13) & +20 (.13)\\
+acting & Append and reason $-$ Rewind & +6 (1.0) & +33 (.09) & +39 (.13) & +20 (.13)\\
+(committed) & Selective recompute $-$ Rewind & +19 (1.0) & +18 (.14) & +27 (.13) & +0 (.91)\\
+ & Fork $-$ Rewind & +12 (1.0) & \sig{+35} (.031) & +39 (.13) & +19 (.13)\\\bottomrule
+\end{tabular}
+\caption{Paired tests. Each cell: mean difference in success (points) and its Holm-corrected task-permutation p-value
+(the relevance row is a single test, uncorrected). Bold: p $<$ 0.05. Breaking: C, D, G, H, G$'$ (4B: C, D);
+committed: B, D, F, H (4B: B, D). Six-task models (4B, gpt-oss) cannot reach p $<$ 0.05 after correction
+(Section~\ref{sec:stats}).}\label{tab:pooled}
+\end{table}
+
+\paragraph{1. Whether a change matters depends on whether it breaks the plan, not on how much it changes.} Under Ignore,
+every model succeeds far more often after a harmless change than after a breaking one: by 69, 61, 64 and 42 points for
+the 4B, 9B, gpt-oss and DeepSeek (Table~\ref{tab:pooled}). A harmless change costs Ignore about the same whether it is
+a system-wide policy rule or a single address field ($-$15 to +4 points, none significant), while ignoring a renamed
+tool almost always fails (0--31\% success in C and D).
+
+\paragraph{2. Stronger models recover from small breaking changes by themselves.} When a reissued card makes a charge
+fail, the error points at the problem: DeepSeek fixed it unaided in 77\% of Ignore arms, against 11\% for a renamed
+tool (+67 points, p = 0.031). The 9B and gpt-oss show the same direction, much weaker (+25, +21). This is the one place
+where locality matters, and it matters more the stronger the model.
+
+\paragraph{3. Every repair beats ignoring a breaking change.} All five repairs beat Ignore on breaking changes for every
+model, by 25 to 88 points; all ten comparisons for the 9B and DeepSeek survive correction, and gpt-oss's gains are as
+large (38--60 points) but cannot reach significance with six tasks.
+
+\begin{table}[t]\centering\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}l ccc ccc ccc@{}}\toprule
+ & \multicolumn{3}{c}{Qwen3.5-9B} & \multicolumn{3}{c}{gpt-oss-120b} & \multicolumn{3}{c}{DeepSeek-V4.1-Flash}\\
+ \cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Strategy & success & tokens (k) & steps & success & tokens (k) & steps & success & tokens (k) & steps\\\midrule
+Ignore & 50\% & 122 & 8.8 & 51\% & 58 & 7.0 & 72\% & 63 & 5.6\\
+Replace and flag & 69\% & 128 & 9.4 & 78\% & 66 & 7.9 & 93\% & 83 & 7.0\\
+Append and reason & \textbf{72\%} & 138 & 9.5 & \textbf{82\%} & 73 & 8.1 & \textbf{95\%} & 76 & 6.2\\
+Selective recompute & 63\% & 132 & 10.5 & 64\% & 72 & 9.6 & 85\% & 77 & 7.1\\
+Rewind & 52\% & 178 & 15.9 & 51\% & 90 & 13.7 & 81\% & 102 & 10.7\\
+Fork & 70\% & 242 & 10.6 & 69\% & 115 & 8.8 & 91\% & 134 & 7.4\\\midrule
+Restart baseline & 47\% & & & 56\% & & & 74\% & &\\\bottomrule
+\end{tabular}
+\caption{Means over all ten situations: success, tokens per episode, and agent steps after the change. Restart
+baseline: how often the model solves the same task from scratch (its other recordings), i.e. what starting over could
+expect.}\label{tab:means}
+\end{table}
+
+\paragraph{4. Rewinding after the agent has acted is the weakest repair.} Once the agent has made a database change,
+every other repair beats Rewind for the 9B, gpt-oss and DeepSeek, by 18--42 points (Selective recompute only ties it
+for DeepSeek). Only Fork's lead on the 9B survives correction, but the direction is the same in 11 of 12 comparisons.
+Rewind undoes correct bookings and often redoes them wrongly; it is the slowest strategy for every model (1.5--1.7
+times the steps of Replace and flag), has the most duplicated or unauthorized writes on the 9B (9\% of arms), and does
+no better than restarting from scratch (Table~\ref{tab:means}).
+
+\paragraph{5. The lightest repairs are at or near the top for every model.} Append and reason has the highest mean
+success for the three models with ten situations, and Replace and flag is within 2--4 points of it, for only 6--20k
+more tokens per episode than Ignore (Table~\ref{tab:means}). Both beat the restart baseline by 12--33 points in the
+global, breaking and committed groups of situations. Heavier repairs do not help: Selective recompute averages 9--18
+points below Append and reason. The two light repairs cannot be ranked against each other.
+
+\paragraph{6. Running two copies never paid for its cost (RQ3).} Even with a perfect choice of which copy to keep, Fork
+was no more successful than the best single strategy for any model, used 1.6--1.9 times the tokens of Replace and
+flag, and threw away 53--121k tokens per episode. It wins no regime-map entry for the 9B, gpt-oss or DeepSeek.
+
+\begin{table}[t]\centering\footnotesize
+\setlength{\tabcolsep}{1.5pt}
+\begin{tabular}{@{}ll cccccccccc@{}}\toprule
+ & & \multicolumn{2}{c}{harmless, field} & \multicolumn{2}{c}{harmless, global} & \multicolumn{2}{c}{breaking,
+ global} & \multicolumn{2}{c}{breaking, field} & \multicolumn{2}{c}{late}\\
+ \cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}\cmidrule(lr){11-12}
+Profile & Model & A & B & E & F & C & D & G & H & A$'$ & G$'$\\\midrule
+\input{figures/final/regime_reordered.tex}
+\\\bottomrule
+\end{tabular}
+\caption{Regime map: the strategy with the highest average utility in each situation, with P(best) in parentheses.
+Bold: P(best) at least 0.8. Pending situations are A, E, C, G; committed are B, F, D, H. R0 Ignore, R3 Replace and flag,
+R4 Append and reason, R5 Selective recompute, R6 Rewind.}\label{tab:regime}
+\end{table}
+
+\paragraph{7. The best strategy depends on the situation (RQ1a), but mostly in one way.} In the regime map
+(Table~\ref{tab:regime}) the main switch is between ignoring and repairing: Ignore wins 31 of 45 entries after a
+harmless change, and a repair wins 42 of 45 after a breaking one (the exceptions are H for gpt-oss and DeepSeek,
+consistent with finding 2). 42 of the 56 repair wins go to Replace and flag or Append and reason. 44 of 90 entries have
+P(best) $\ge 0.8$. The ignore-or-repair choice is robust to the weights: multiplying each weight by a random factor
+between 1/2 and 2 leaves it unchanged in at least 80\% of draws in 88 of 90 combinations.
+
+\paragraph{8. A situation-based rule never reliably beats always using one light repair (RQ1b).} For each profile we fit
+the best rule of at most two questions about the situation on nine situations and scored it on the tenth, against
+the best single strategy. The gain was indistinguishable from zero for the 9B ($-$0.68 to +0.04) and for gpt-oss under
+the latency and cost profiles, positive only for gpt-oss under the safety-critical profile (+2.6, interval +0.1 to
++5.8), and \emph{negative} for DeepSeek against always appending ($-$0.3 to $-$1.2, two of three intervals below zero).
+
+\paragraph{9. Larger models prefer the same light repairs, and need them less (RQ4).} From the 9B to DeepSeek every
+strategy's success rises by 21--29 points and the spread between strategies narrows; Ignore's penalty on breaking
+changes falls from 61 to 42 points. gpt-oss-120b solved fewer recordings than the 9B (11 vs 14 of 39), partly because
+it more often handed the customer to a human (9 vs 3 of 39); on solved recordings its ordering of strategies is close
+to the 9B's.
+
+\subsection{When and how precisely to check, the notice, and escalation}\label{sec:extension}
+
+Each extension arm is paired with one that differs in one setting only (9B, gpt-oss, DeepSeek; uncorrected,
+exploratory tests).
+
+\paragraph{10. Checking lazily costs nothing measurable (RQ2), correcting the midpoint.} The midpoint reported that
+checking only before a database change, rather than before every tool call, lowered success by about 20 points; that
+gap was the bug described in Section~\ref{sec:built}. On corrected data, every-call minus lazy is +12 and $-$4 points
+for the 9B (Replace and flag, Selective recompute; p $\ge$ 0.36), $-$11 and +8 for gpt-oss, and $-$2 and 0 for
+DeepSeek. Checking immediately was never more than 2 points better than every-call, and up to 15 points worse. The
+lazy check runs far fewer comparisons, so it is the cheaper default.
+
+\paragraph{11. A more precise check saves tokens, not failures.} Checking only whether a stated condition still holds
+(C7) raised no alarm on the harmless address change and cut tokens there by 19--23\% with Replace and flag (2--23\% with
+Selective recompute). Success was unchanged for DeepSeek and 4--28 points lower for the smaller models, none
+significant. Checking the whole record instead of the fields seen made no difference (within 8 points).
+
+\paragraph{12. The notice matters only for the 9B.} Silent update is Replace and flag without the
+notice. On breaking changes the notice helped the 9B by 12 points but not gpt-oss ($-$6) or DeepSeek ($-$3): stronger
+models notice the changed record unprompted. Appending only the changed fields (R4d) was 3--8 points below appending
+the whole record, not significantly.
+
+\paragraph{13. Escalation depends entirely on how it is credited.} The benchmark does not simulate the human, so an
+escalated arm fails and Escalate never wins. If escalation counts as success exactly when the change breaks the plan,
+it wins the card-reissue situations (G, H) for the 9B and gpt-oss under every profile, some tool-rename situations,
+and G for DeepSeek, but never a harmless one. Whether to escalate is thus a question about the cost of a human, which
+our scores do not model.
+
+% =====================================================================================
+\section{Negative and null results}\label{sec:negative}
+
+Several hypotheses we set out to test were not supported (Table~\ref{tab:negative}). Each bounds what the positive
+findings mean, and each is useful to an operator, who would otherwise pay for these ideas without benefit.
+
+\begin{table}[ht]\centering\small
+\begin{tabularx}{\linewidth}{@{}p{0.3\linewidth} Y l@{}}\toprule
+Hypothesis & What we found & Finding\\\midrule
+Choosing a strategy by situation beats one fixed strategy (RQ1b) & No reliable gain for any model; worse than always
+  using Append and reason for DeepSeek. & 8\\
+Running two copies pays when the right copy is unclear (RQ3) & Never, even with a perfect choice of copy. & 6\\
+Redoing affected steps beats patching the transcript; best for small models (midpoint) & Selective recompute trails
+  Append and reason by 9--18 points. & 5\\
+Lazy checking lowers success (midpoint) & Not reproduced: the gap was a harness bug. & 10\\
+The notice is what makes Replace and flag work (midpoint) & Only for the 9B, not gpt-oss or DeepSeek. & 12\\
+A more precise check raises success & Saves tokens, but success is unchanged or lower. & 11\\
+Appending only the changed fields is enough & 3--8 points lower for every model, not significant. & 12\\
+\bottomrule
+\end{tabularx}
+\caption{Hypotheses that were not supported. With six to eight tasks per model, a null result means no effect was
+detected, not that none exists.}\label{tab:negative}
+\end{table}
+
+\paragraph{Why the situation-based rule fails.} RQ1a is answered yes and RQ1b no, and the two are consistent. The rule
+is even told whether the change breaks the plan, which a deployed system would have to estimate. But for a left-out
+situation it must borrow its neighbours' winner, and when that winner does not carry over the loss is large, while a
+fixed light repair is never far from the best: after a harmless change it costs only a few thousand tokens. The
+stronger the model, the cheaper an unneeded repair, so the worse the rule does by comparison.
+
+\paragraph{Why the null results are informative.} Comparisons are paired, and the weights and the RQ1b procedure were
+fixed before these data were collected; both reversals of midpoint claims have a known cause.
+
+% =====================================================================================
+\section{Discussion}
+
+\paragraph{What an operator should do.} Detect changes, and repair only those that break the plan, by telling the agent
+what changed (Replace and flag, or Append and reason); when in doubt, repair, since an unneeded light repair is cheap.
+Do not rewind after the agent has acted or run two copies, and check lazily, before database changes. Three midpoint
+findings hold on all four models and three did not (Section~\ref{sec:negative}).
+
+\paragraph{Threats to validity and limitations.} \emph{Samples are small}: 6--8 tasks per model, so fine rankings
+are not possible. \emph{The customer differs}: the local models played their own customer while both hosted models
+used DeepSeek, so cross-model comparisons mix agent and customer effects; gpt-oss vs DeepSeek is the cleanest.
+\emph{Rewind is nearly a full restart} for global changes, which the system prompt carries from step 0. \emph{Fork is
+an upper bound}, as it is told which copy is right. \emph{Hosted outputs are not exactly repeatable}. The weights are
+judgment calls, though the main choices survive halving or doubling each one. The study covers one domain, a
+simulated customer, one synthetic change per run, and latency in steps rather than seconds; the dependency record (C8)
+and history compression (C9) were not varied, so RQ5 is untested, and the 24-situation design that would estimate
+every variable's effect was not run.
+
+% =====================================================================================
+\section{Conclusion}
+
+Answers to the research questions, across four open-weight models from 4B to 120B parameters:
+\begin{itemize}
+\item \textbf{RQ1a} (does the best strategy depend on the situation?): yes, mainly on whether the change breaks the plan.
+\item \textbf{RQ1b} (does choosing by situation beat one fixed strategy?): no, for any model.
+\item \textbf{RQ2} (when and how precisely to check?): lazy checking costs nothing; precise checks save only tokens.
+\item \textbf{RQ3} (when does Fork pay?): never in our data, even with a perfect choice of copy.
+\item \textbf{RQ4} (do larger models prefer other strategies?): the same light repairs, needed less.
+\end{itemize}
+Next steps are more tasks per model, a second domain, and a model of the human for escalation.
+
+% =====================================================================================
+\section*{AI usage addendum}\label{sec:ai}
+
+As in the proposal, generative AI tools were used in preparing this report: for literature search, for surfacing
+candidate citations that I then verified against their sources, for drafting and rephrasing text to fit the page
+limit, and for editing the LaTeX formatting. In addition, the code was machine-generated: I used Claude Code (Claude
+Opus 5.5) to write the harness, the $\tau^2$ adapter, the benchmark runners, the hosted-API client, the automated
+tests, and the analysis and figure scripts from my specifications. All figures and tables are produced by those
+scripts directly from the result files; no number was typed in by hand. The project's substantive content, the
+research question, the configuration and strategy spaces, the scope, the choice of benchmark and models, how each
+problem below was handled, and the decision to run, stop or rerun each experiment, reflects my own reasoning, and I am
+glad to discuss any of it at length.
+
+\paragraph{What I had to fix.}
+\begin{itemize}
+\item \textbf{Harness bugs.} (1) Relevance labels first ignored when a change was injected, so some harmless changes
+  were labelled breaking; labels were made timing-aware and the pilot data relabelled. (2) Empty agent turns could
+  reach the customer; a fallback was added and the remaining such arms are excluded. (3) For the card reissue, the
+  label accepted only one correct outcome, and undoing a charge recreated the old card; arms were rescored and the
+  affected ones rerun. (4) The lazy check missed calls to a renamed tool (Section~\ref{sec:built}); 74 arms were rerun
+  and a midpoint finding withdrawn.
+\item \textbf{Setup error.} The first hosted runs used gpt-oss-120b as its own customer. I questioned the result (2
+  of 39 recordings solved, against 14 for the 9B), which led to the stop-marker finding (Section~\ref{sec:models}) and
+  a rerun with the DeepSeek customer.
+\item \textbf{Errors in generated text.} Midpoint report: a design efficiency of 57\% instead of 95\%, citation
+  titles that did not match their arXiv records, overstated related-work claims. Drafts of this paper: about a dozen
+  claims that did not match the result files. All were corrected; every number here was checked against the results.
+\end{itemize}
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+\end{document}

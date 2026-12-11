@@ -1,4 +1,18 @@
-runs/
+# Run outputs. Transcripts, recordings and logs stay local (about 240 MB); the per-arm results that every
+# number in the final report is computed from are committed (about 10 MB).
+runs/**
+!runs/**/
+!runs/local_pilot/current/results/*.jsonl
+!runs/local_pilot/current/results/screen_*.json
+!runs/local_pilot/current/annotated/*.jsonl
+!runs/local_pilot/current/audit/*.md
+!runs/local_pilot/current/audit/*.py
+!runs/local_pilot/current/report.md
+!runs/local_pilot/current/gates.json
+!runs/arc/*/results/*.jsonl
+!runs/arc/*/results/screen_*.json
+!runs/arc/*/report.md
+!runs/arc/*/gates.json
 __pycache__/
 *.pyc
 .venv/
@@ -6,7 +20,14 @@ __pycache__/
 .deps/
 # LaTeX build outputs (rebuild: cd report && tectonic main.tex)
 report/*.pdf
+!report/final_report.pdf
+!report/CS6204_midpoint_Jasper_Hopkins.pdf
 report/*.log
 report/*.blg
 report/*.aux
 report/*.bbl
+.arc_key
+.worktrees/
+# Copies of other authors' papers (not redistributable); fetch them from arXiv by the ids in references/README.md
+references/papers/
+references/text/

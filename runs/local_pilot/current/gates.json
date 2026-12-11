@@ -1,0 +1,47 @@
+{
+  "tool_call_parsing": {
+    "value": 0.010475557033588294,
+    "pass": true,
+    "rule": "< 2% invalid tool calls"
+  },
+  "relied_on_filled": {
+    "value": 0.9953109411373462,
+    "pass": true,
+    "rule": ">= 80% of tool calls fill relied_on"
+  },
+  "replay_fidelity": {
+    "value": 0.9666666666666667,
+    "pass": true,
+    "rule": ">= 90% next-action match at temperature 0"
+  },
+  "prefix_cache": {
+    "value": [
+      true
+    ],
+    "pass": true,
+    "rule": "identical greedy output with/without cache hit, no NaN"
+  },
+  "token_profiles": {
+    "value": {
+      "E2": {
+        "input": 139782,
+        "output": 10305,
+        "cached_share": 0.684,
+        "n_arms": 2085
+      }
+    },
+    "pass": true,
+    "rule": "measured and fed to cost model"
+  },
+  "harness_integrity": {
+    "value": {
+      "arm_errors": 0,
+      "arms": 2124,
+      "arms_with_repair_loops": 0,
+      "checked": 20,
+      "matched": 20
+    },
+    "pass": true,
+    "rule": "< 2% arm errors; no repair loops; ledger replay reproduces the DB"
+  }
+}

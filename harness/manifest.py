@@ -1,4 +1,4 @@
-"""Run manifests (PLAN.md §9): everything needed to reproduce an episode."""
+"""Run manifests (docs/PLAN.md §9): everything needed to reproduce an episode."""
 
 from __future__ import annotations
 

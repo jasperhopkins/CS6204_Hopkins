@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Overnight local pilot (PLAN.md §9A). Safe to re-run: every step is idempotent and the
+# Overnight local pilot (docs/PLAN.md §9A). Safe to re-run: every step is idempotent and the
 # pilot resumes from its run directory.
 #
 #   scripts/run_local_pilot.sh                 # run in the foreground (use tmux/screen), or

@@ -1,16 +1,18 @@
-"""LLM clients with per-call usage logging (PLAN.md §3.4).
+"""LLM clients with per-call usage logging (docs/PLAN.md §3.4).
 
 Three clients share one interface:
 - ``MockLLM``: a scripted policy, free, used for every test and dry run.
 - ``AnthropicClient``: Claude via the Anthropic SDK (adaptive thinking, fixed effort).
-- ``OpenAICompatClient``: self-hosted SGLang/vLLM endpoints.
+- ``OpenAICompatClient``: self-hosted SGLang/vLLM endpoints, and Virginia Tech's free ARC LLM API.
 
 The two real clients refuse to construct unless spending is explicitly enabled
-(see ``require_spend_permission``). Nothing in this repository enables it.
+(see ``require_spend_permission``). Nothing in this repository enables paid spending; the ARC
+runner (experiments/arc_run.py) enables only the free ARC endpoint, with AGOS_ALLOW_ARC=1.
 """
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
@@ -29,15 +31,21 @@ class SpendNotAllowed(RuntimeError):
     pass
 
 
-def require_spend_permission(what: str, local: bool = False) -> None:
+ARC_BASE_URL = "https://llm-api.arc.vt.edu/api/v1"
+
+
+def require_spend_permission(what: str, local: bool = False, arc: bool = False) -> None:
     """Block any client that can cost money unless the operator opted in.
 
     API calls need AGOS_ALLOW_SPEND=1. A self-hosted endpoint on localhost needs
-    AGOS_ALLOW_LOCAL=1 (it is free only if you already own the GPU).
+    AGOS_ALLOW_LOCAL=1 (it is free only if you already own the GPU). The ARC endpoint (free for VT
+    users) needs AGOS_ALLOW_ARC=1, which does not open any paid endpoint.
     """
     if os.environ.get("AGOS_ALLOW_SPEND") == "1":
         return
     if local and os.environ.get("AGOS_ALLOW_LOCAL") == "1":
+        return
+    if arc and os.environ.get("AGOS_ALLOW_ARC") == "1":
         return
     var = "AGOS_ALLOW_LOCAL=1 (local GPU) or AGOS_ALLOW_SPEND=1" if local else "AGOS_ALLOW_SPEND=1"
     raise SpendNotAllowed(f"{what} can incur cost; set {var} to enable it deliberately.")
@@ -244,6 +252,105 @@ def _schema_errors(args: dict[str, Any], schema: dict[str, Any] | None) -> str |
     return None
 
 
+class APIHalted(RuntimeError):
+    """The circuit breaker stopped all requests to a shared API (bad key, repeated request errors, or an
+    outage that outlasted its limit). Nothing more is sent by this process."""
+
+
+class Breaker:
+    """Process-wide guard for a shared hosted API (ARC), so a run can never flood it.
+
+    Every request from every client sharing the breaker passes through ``before_request`` and
+    ``record``:
+    - rate cap: request starts are spaced at least 60/max_rpm seconds apart;
+    - auth errors (401/403) stop all requests at once, for good;
+    - ``max_bad`` consecutive non-retryable 4xx responses (a request bug or an API change) stop all requests;
+    - ``trip_after`` consecutive transient failures (429, 5xx, timeouts, refused connections) pause every
+      thread for ``cooldown`` seconds (doubling to ``max_cooldown``). When a pause ends, exactly one test
+      request is let through while every other thread keeps waiting: if it succeeds, all resume; if it fails,
+      the next pause starts. An outage therefore costs one request per pause. Once the pauses add up to
+      ``max_paused`` seconds, all requests stop.
+    """
+
+    def __init__(self, max_rpm: float = 120, trip_after: int = 20, cooldown: float = 600, max_cooldown: float = 3600,
+                 max_paused: float = 8 * 3600, max_bad: int = 5, probe_timeout: float = 1200,
+                 log: Callable[[str], None] | None = None) -> None:
+        self._lock = threading.Lock()
+        self.min_gap = 60.0 / max_rpm
+        self.trip_after, self.base_cooldown, self.max_cooldown = trip_after, cooldown, max_cooldown
+        self.max_paused, self.max_bad, self.probe_timeout = max_paused, max_bad, probe_timeout
+        self.cooldown = cooldown
+        self.next_slot = 0.0
+        self.paused_until = 0.0
+        self.paused_total = 0.0
+        self.recovering = False  # a pause happened and no request has succeeded since
+        self.probe_since: float | None = None  # when the single test request after a pause was let through
+        self.fail_streak = self.bad_streak = 0
+        self.halted: str | None = None
+        self.sent = 0
+        self.log = log or (lambda msg: None)
+
+    def before_request(self) -> None:
+        while True:
+            with self._lock:
+                if self.halted:
+                    raise APIHalted(self.halted)
+                now = time.monotonic()
+                probe_busy = self.probe_since is not None and now - self.probe_since < self.probe_timeout
+                if now >= self.paused_until and not (self.recovering and probe_busy):
+                    if self.recovering:
+                        self.probe_since = now
+                    slot = max(now, self.next_slot)
+                    self.next_slot = slot + self.min_gap
+                    self.sent += 1
+                    break
+                wait = self.paused_until - now if now < self.paused_until else 1.0
+            time.sleep(max(0.05, min(5.0, wait)))
+        if slot > now:
+            time.sleep(slot - now)
+
+    def record(self, status: int | None) -> None:
+        """``status``: HTTP code (any code below 400 means the API answered normally; callers pass 200 for a
+        context-overflow 400, which is an episode outcome, not an API fault), or None for a network error,
+        timeout or truncated body."""
+        with self._lock:
+            if status is not None and status < 400:
+                if self.recovering:
+                    self.log("API answering again; resuming")
+                self.fail_streak = self.bad_streak = 0
+                self.cooldown = self.base_cooldown
+                self.recovering, self.probe_since = False, None
+            elif status in (401, 403):
+                self._halt(f"HTTP {status}: the API key was rejected")
+            elif status is not None and 400 <= status < 500 and status != 429:
+                self.recovering, self.probe_since = False, None  # the API answered, so it is up
+                self.bad_streak += 1
+                if self.bad_streak >= self.max_bad:
+                    self._halt(f"{self.bad_streak} requests in a row rejected (last HTTP {status})")
+            else:
+                self.fail_streak += 1
+                if time.monotonic() < self.paused_until:
+                    return  # a request sent before the pause began; the pause already covers it
+                if self.recovering or self.fail_streak >= self.trip_after:
+                    self._pause(status)
+
+    def _pause(self, status: int | None) -> None:
+        if self.paused_total + self.cooldown > self.max_paused:
+            self._halt(f"API still failing after {self.paused_total / 60:.0f} min of pauses (last: {status})")
+            return
+        self.log(f"{self.fail_streak} failed requests in a row (last: {status}); pausing all requests for "
+                 f"{self.cooldown / 60:.1f} min, then sending one test request")
+        self.paused_until = time.monotonic() + self.cooldown
+        self.paused_total += self.cooldown
+        self.cooldown = min(2 * self.cooldown, self.max_cooldown)
+        self.recovering, self.probe_since = True, None
+
+    def _halt(self, reason: str) -> None:
+        if not self.halted:
+            self.halted = reason
+            self.log(f"STOPPING ALL REQUESTS: {reason}")
+
+
 class Progress:
     """Shared, thread-safe record of in-flight requests to one server, for hang detection.
 
@@ -287,9 +394,14 @@ class OpenAICompatClient:
     def __init__(self, model: str, base_url: str = "http://127.0.0.1:30000/v1", temperature: float = 0.7,
                  max_tokens: int = 4096, timeout: float = 600.0, retries: int = 6, backoff: float = 2.0,
                  enable_thinking: bool = True, extra_body: dict[str, Any] | None = None,
-                 alive: Callable[[], bool] | None = None, progress: Progress | None = None) -> None:
+                 alive: Callable[[], bool] | None = None, progress: Progress | None = None,
+                 api_key: str | None = None, template_kwargs: bool = True, breaker: Breaker | None = None) -> None:
+        """``api_key`` is sent as a Bearer token. ``template_kwargs`` sends Qwen's chat_template_kwargs
+        (thinking on/off); hosted APIs serving other families get thinking settings via ``extra_body``."""
         local = base_url.startswith(("http://localhost", "http://127.0.0.1"))
-        require_spend_permission(f"OpenAI-compatible endpoint {base_url}", local=local)
+        arc = base_url.rstrip("/") == ARC_BASE_URL
+        require_spend_permission(f"OpenAI-compatible endpoint {base_url}", local=local, arc=arc)
+        self.api_key, self.template_kwargs, self.breaker = api_key, template_kwargs, breaker
         self.model, self.base_url = model, base_url.rstrip("/")
         self.temperature, self.max_tokens, self.timeout = temperature, max_tokens, timeout
         self.retries, self.backoff = retries, backoff
@@ -300,18 +412,49 @@ class OpenAICompatClient:
         self._lock = threading.Lock()
 
     # ----- transport -----
+    def headers(self) -> dict[str, str]:
+        h = {"Content-Type": "application/json"}
+        if self.api_key:
+            h["Authorization"] = f"Bearer {self.api_key}"
+        return h
+
+    def get(self, path: str, timeout: float = 30.0) -> dict[str, Any]:
+        """One unretried GET (e.g. /models), for health checks."""
+        req = urllib.request.Request(self.base_url + path, headers=self.headers())
+        if self.breaker is not None:
+            self.breaker.before_request()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            if self.breaker is not None:
+                self.breaker.record(e.code)
+            raise
+        except (OSError, http.client.HTTPException, ValueError):
+            if self.breaker is not None:
+                self.breaker.record(None)
+            raise
+        if self.breaker is not None:
+            self.breaker.record(200)
+        return data
+
     def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = self.base_url + path
         body = json.dumps(payload).encode()
         last: Exception | None = None
+        retry_after = 0.0
+        br = self.breaker
         for attempt in range(self.retries + 1):
             if attempt and self.alive is not None and not self.alive():
                 break  # the server process has exited; retrying cannot help, the caller must restart it
             if attempt:
                 with self._lock:
                     self.stats["retries"] += 1
-                time.sleep(min(60.0, self.backoff * 2 ** (attempt - 1)) * (0.75 + 0.5 * random.random()))
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+                time.sleep(max(retry_after, min(60.0, self.backoff * 2 ** (attempt - 1)) * (0.75 + 0.5 * random.random())))
+            retry_after = 0.0
+            req = urllib.request.Request(url, data=body, headers=self.headers())
+            if br is not None:
+                br.before_request()  # may wait (rate cap, pause) or raise APIHalted; never sends when halted
             try:
                 with self._lock:
                     self.stats["requests"] += 1
@@ -319,23 +462,36 @@ class OpenAICompatClient:
                     self.progress.start()
                 try:
                     with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                        return json.loads(resp.read())
+                        data = json.loads(resp.read())
                 finally:
                     if self.progress is not None:
                         self.progress.done()
+                if br is not None:
+                    br.record(200)
+                return data
             except urllib.error.HTTPError as e:
                 text = e.read().decode(errors="replace")[:2000]
                 if e.code == 400 and any(w in text.lower() for w in ("context length", "maximum context",
                                                                      "too long", "max_model_len", "exceeds")):
+                    if br is not None:
+                        br.record(200)  # the API answered; the episode simply outgrew the context
                     raise ContextOverflow(text) from e
+                if br is not None:
+                    br.record(e.code)
                 if e.code in (429, 500, 502, 503, 504):
                     last = e
+                    with contextlib.suppress(Exception):  # ARC: {"error": {"retry_after_s": ...}}, no header
+                        retry_after = min(300.0, float(json.loads(text)["error"]["retry_after_s"]))
                     continue
                 raise BadRequest(f"HTTP {e.code}: {text}") from e
             except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as e:
+                if br is not None:
+                    br.record(None)
                 last = e
                 continue
             except json.JSONDecodeError as e:  # truncated body from a dying server
+                if br is not None:
+                    br.record(None)
                 last = e
                 continue
         with self._lock:
@@ -350,7 +506,7 @@ class OpenAICompatClient:
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "seed": seed,
-            "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
+            **({"chat_template_kwargs": {"enable_thinking": self.enable_thinking}} if self.template_kwargs else {}),
             **self.extra_body,
         }
         if tools:

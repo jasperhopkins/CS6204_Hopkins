@@ -2,7 +2,7 @@
 
 Each task's gold is a *program* over state, not a fixed action list, so the
 correct outcome after a mutation can be computed exactly. This gives the exact
-relevance labels described in PLAN.md §3.1 (E2).
+relevance labels described in docs/PLAN.md §3.1 (E2).
 
 ``controller`` is the brain of the mock agent: the gold program applied to the
 agent's *beliefs* (what its context says), not to the true state. A stale

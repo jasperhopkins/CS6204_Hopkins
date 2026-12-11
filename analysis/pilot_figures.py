@@ -1,4 +1,4 @@
-"""Preliminary figures for the local pilot (PLAN.md §9A): Pareto frontiers and regime maps.
+"""Preliminary figures for the local pilot (docs/PLAN.md §9A): Pareto frontiers and regime maps.
 
 Inputs are the pilot's results/*.jsonl files. Only OK rows with a known outcome are used
 (``regime.load``). Every interval is a 95% task-clustered bootstrap: tasks are resampled
@@ -87,18 +87,20 @@ def ci(v: np.ndarray) -> tuple[float, float, float]:
     return float(v[0]), float(np.percentile(rest, 2.5)), float(np.percentile(rest, 97.5))
 
 
-def frontier_2d(succ: dict[str, np.ndarray], cost: dict[str, np.ndarray], level: float = 0.95) -> dict[str, bool]:
+def frontier_2d(succ: dict[str, np.ndarray], cost: dict[str, np.ndarray], level: float | None = 0.95) -> dict[str, bool]:
     """On the frontier unless some other action has >= success and <= cost (one strictly) in
-    at least `level` of the bootstrap resamples."""
+    at least `level` of the bootstrap resamples. ``level=None`` uses the point estimates only (row 0):
+    the ordinary Pareto frontier."""
     keep = {}
+    rows = slice(0, 1) if level is None else slice(1, None)
     for a in succ:
-        dominated = np.zeros(len(succ[a]) - 1, dtype=bool)
+        dominated = np.zeros(len(succ[a][rows]), dtype=bool)
         for b in succ:
             if b == a:
                 continue
-            s_a, s_b, c_a, c_b = succ[a][1:], succ[b][1:], cost[a][1:], cost[b][1:]
+            s_a, s_b, c_a, c_b = succ[a][rows], succ[b][rows], cost[a][rows], cost[b][rows]
             dominated |= (s_b >= s_a) & (c_b <= c_a) & ((s_b > s_a) | (c_b < c_a))
-        keep[a] = dominated.mean() < level
+        keep[a] = not dominated[0] if level is None else dominated.mean() < level
     return keep
 
 

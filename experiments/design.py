@@ -1,6 +1,6 @@
-"""Design matrices for the behavioral family (PLAN.md §4).
+"""Design matrices for the behavioral family (docs/PLAN.md §4).
 
-PLAN.md asks for a "resolution-IV fractional factorial / orthogonal array" in
+docs/PLAN.md asks for a "resolution-IV fractional factorial / orthogonal array" in
 24 runs over C1–C4, C6–C9. That design does not exist: a strength-2
 orthogonal array needs a run count divisible by 3·3 = 9 for every pair of
 3-level factors, and 24 is not. This script therefore builds a
@@ -10,7 +10,7 @@ main-effect columns and D-efficiency), so the reduction can be stated honestly
 in the preregistration. Use ``--runs 36`` for a design closer to orthogonal.
 
 It also writes one-factor-at-a-time (OFAT) sweeps around a base configuration
-for C7, C8 and C10, as PLAN.md §4 specifies.
+for C7, C8 and C10, as docs/PLAN.md §4 specifies.
 
 Usage:
   python -m experiments.design --runs 24 --seed 0 --out experiments/design_behavioral.csv

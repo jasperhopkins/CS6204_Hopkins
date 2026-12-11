@@ -59,11 +59,15 @@ def by_situation(rows: list[dict]) -> dict[str, list[dict]]:
     return out
 
 
+FRONTIER_LEVEL: float | None = 0.95  # --frontier point sets None (the ordinary, point-estimate frontier)
+
+
 def panel(ax, rows: list[dict]) -> None:
-    """Success vs total tokens per action: colour = action, filled = on the 95% Pareto frontier."""
+    """Success vs total tokens per action: colour = action, filled = on the Pareto frontier
+    (by default, not dominated in 95% of bootstrap resamples; with --frontier point, by the point estimates)."""
     succ = task_bootstrap(rows, lambda r: float(r["success"]))
     tok = task_bootstrap(rows, total_tokens)
-    keep = frontier_2d(succ, tok)
+    keep = frontier_2d(succ, tok, FRONTIER_LEVEL)
     for a in sorted(succ):
         s, s_lo, s_hi = ci(succ[a])
         t, t_lo, t_hi = (x / 1e3 for x in ci(tok[a]))
@@ -78,17 +82,22 @@ def panel(ax, rows: list[dict]) -> None:
 
 
 def pareto(models: dict[str, dict[str, list[dict]]], path: Path) -> None:
-    fig, axes = plt.subplots(len(models), len(SITUATIONS), figsize=(7.0, 1.6 * len(models) + 0.55),
+    # At most 5 panels per row; more situations (L1r has 10) wrap onto further rows, each titled.
+    cols = min(len(SITUATIONS), 5)
+    per_model = -(-len(SITUATIONS) // cols)
+    nrows = len(models) * per_model
+    fig, axes = plt.subplots(nrows, cols, figsize=(7.0 if cols <= 4 else 8.5, 1.6 * nrows + 0.55 + 0.15 * (per_model > 1) * nrows),
                              squeeze=False, facecolor=SURFACE, sharey=True)
     for i, (model, sits) in enumerate(models.items()):
-        for j, (code, _, _, title) in enumerate(SITUATIONS):
-            ax = axes[i, j]
+        for k, (code, _, _, title) in enumerate(SITUATIONS):
+            row, j = i * per_model + k // cols, k % cols
+            ax = axes[row, j]
             panel(ax, sits[code])
-            if i == 0:
-                ax.set_title(f"{code}: {title}", fontsize=7, color=INK, loc="left")
+            if row == 0 or per_model > 1:
+                ax.set_title(f"{code}: {title}", fontsize=7 if cols <= 4 else 6.5, color=INK, loc="left")
             if j == 0:
                 ax.set_ylabel(f"{model}\nsuccess rate", fontsize=7, color=INK_2)
-            if i == len(models) - 1:
+            if row == nrows - 1:
                 ax.set_xlabel("tokens per episode (k)", fontsize=7, color=INK_2)
     acts = sorted({r["action"] for sits in models.values() for rs in sits.values() for r in rs})
     handles = [plt.Line2D([], [], marker=MARKERS[a], linestyle="", color=ACTION_COLORS[a], markersize=5,
@@ -164,8 +173,11 @@ def main(argv=None) -> int:
     ap.add_argument("--all-baselines", action="store_true", help="keep arms whose recording failed unperturbed")
     ap.add_argument("--situations", choices=("l1", "l1r"), default="l1",
                     help="l1r adds E-H (policy rule, card reissue); give PATH as l1.jsonl,l1r.jsonl")
+    ap.add_argument("--frontier", choices=("bootstrap", "point"), default="bootstrap",
+                    help="hollow = dominated in 95%% of bootstrap resamples (midpoint report) or by the point estimates")
     args = ap.parse_args(argv)
-    global SITUATIONS
+    global SITUATIONS, FRONTIER_LEVEL
+    FRONTIER_LEVEL = None if args.frontier == "point" else 0.95
     if args.situations == "l1r":
         SITUATIONS = L1R_SITUATIONS
     out = Path(args.out)

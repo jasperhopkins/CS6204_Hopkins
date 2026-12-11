@@ -143,6 +143,38 @@ class LazyTrigger(unittest.TestCase):
         self.assertEqual(co.detections, 1)
 
 
+    def test_call_under_a_renamed_write_tools_old_name_is_checked(self):
+        """The agent's cached tool list still has the old name after a rename; calling it is an attempted write,
+        so the lazy check fires (before 2026-12-04 the call counted as a read and went through unchecked)."""
+        import copy
+
+        from envs.toy_airline.mutations import tool_rename
+        from harness.actions import Coordinator
+        from harness.context import ToolCall
+        from harness.ledger import READ_ONLY
+        from harness.llm import LLMResponse, Usage
+
+        _, rec = _record()
+        state = copy.deepcopy(rec.checkpoints[2])
+        tool_rename("book_flight", "create_booking").apply(state.env)
+        self.assertIsNone(state.env.tool("book_flight"))
+        self.assertNotEqual(state.env.former_tool("book_flight").reversibility, READ_ONLY)
+        self.assertIsNone(state.env.former_tool("get_user"))  # never renamed
+
+        class Scripted:
+            def complete(self, system, messages, tools, seed):
+                call = ToolCall("w1", "book_flight", {"user_id": "u1", "flight_id": "F100", "payment_id": "cc_1"})
+                return LLMResponse("", [call], Usage(10, 0, 0, 5), "scripted")
+
+        agent = Agent(Scripted(), max_steps=20)
+        co = Coordinator.for_action(agent, DetectionConfig(trigger="checkpoint_commit", precision="field"), "R3")
+        effects = len(state.env.ledger.effects)
+        agent.step(state, co)
+        self.assertEqual(co.detections, 1)  # the registry change was found before the call
+        self.assertEqual(len(state.env.ledger.effects), effects)  # and the stale call was withheld
+        self.assertIn("create_booking", [t["name"] for t in state.tool_schemas])  # R3 refreshed the tool list
+
+
 class EmptyTurnRetry(unittest.TestCase):
     def test_empty_turn_is_retried_with_a_nudge_that_is_not_kept(self):
         from harness.agent import EMPTY_TURN_NUDGE

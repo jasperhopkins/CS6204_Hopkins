@@ -1,11 +1,11 @@
-"""Environment interface the harness drives (PLAN.md §3.1, §3.5).
+"""Environment interface the harness drives (docs/PLAN.md §3.1, §3.5).
 
 An adapter (toy airline, τ²-bench, coding repo, ARE) exposes:
 - tools with a declared kind, reversibility and the resource keys a call may read
   (the latter is the *tool-declared* dependency source, C8);
 - ``call`` returning the tool output plus the resources it read;
 - ``peek`` to fetch a resource's current state without side effects (this is the
-  one comparison detection performs, PLAN.md §3.5);
+  one comparison detection performs, docs/PLAN.md §3.5);
 - ``snapshot`` / ``restore`` for counterfactual replay (§3.6);
 - ``compensate`` for Rewind/Fork undo of recorded effects.
 """
@@ -64,6 +64,18 @@ class Environment(abc.ABC):
 
     def tool(self, name: str) -> ToolSpec | None:
         return next((t for t in self.tools() if t.name == name), None)
+
+    def former_tool(self, name: str) -> ToolSpec | None:
+        """The spec of a tool that a registry change renamed away from ``name`` (``tool_aliases``: new name ->
+        old name), under its old name; None if ``name`` was never renamed. The agent's cached tool list keeps
+        the old name until a repair refreshes it, so a call under the old name is still the agent's attempt at
+        that tool: whether it writes must come from here, not from the current registry (2026-12-04)."""
+        for new, old in getattr(self, "tool_aliases", {}).items():
+            if old == name and new != name:
+                spec = self.tool(new)
+                if spec is not None:
+                    return ToolSpec(name, spec.description, spec.parameters, spec.reversibility, spec.declared_reads)
+        return None
 
     @abc.abstractmethod
     def call(self, name: str, args: dict[str, Any]) -> ToolOutput: ...

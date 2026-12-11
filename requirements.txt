@@ -1,6 +1,6 @@
 # Core (offline harness, design, analysis)
 numpy>=2.0
 matplotlib>=3.9  # analysis/pilot_figures.py
-# Optional, only for real model runs (gated behind AGOS_ALLOW_SPEND / AGOS_ALLOW_LOCAL)
-# anthropic
+# Optional, only for running new arms (local vLLM or the VT ARC API; gated behind AGOS_ALLOW_LOCAL / AGOS_ALLOW_ARC):
 # openai
+# tau2  (τ²-bench, installed from its repository)

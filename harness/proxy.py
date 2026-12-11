@@ -1,4 +1,4 @@
-"""Resource proxy: version-stamps every read and performs detection (PLAN.md §3.5).
+"""Resource proxy: version-stamps every read and performs detection (docs/PLAN.md §3.5).
 
 Detection is one comparison: the version recorded when a span was built vs the
 resource's current version. What varies is *when* the comparison runs (C6,

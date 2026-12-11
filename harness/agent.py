@@ -158,7 +158,10 @@ class Agent:
                 state.ctx.add(Message("tool", json.dumps({"error": f"invalid tool call: {call.error}"}),
                                       tool_call_id=call.id, obs_id=state.proxy.new_obs_id(), step=state.step))
                 continue
-            spec = state.env.tool(call.name)
+            # A call under a tool's old name (renamed since the agent's tool list was cached) is still the
+            # agent's attempt at that tool, so it counts as a write if the tool writes. Before 2026-12-04 it
+            # counted as a read and the lazy (checkpoint_commit) check never fired on it.
+            spec = state.env.tool(call.name) or state.env.former_tool(call.name)
             writes = spec is not None and spec.reversibility != READ_ONLY
             if not hooks.before_tool(state, call, writes):
                 # A repair ran. This call and the rest of the turn were decided on stale
