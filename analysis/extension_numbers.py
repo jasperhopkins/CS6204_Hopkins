@@ -7,6 +7,7 @@ rescored L1r file (annotated/l1r.jsonl if present) and R3/R5 serve as the refere
 detections), using only arms from recordings that solved their task unless --all-baselines.
 
     .venv/bin/python -m analysis.extension_numbers runs/local_pilot/current --out report/figures/extension.md
+    .venv/bin/python -m analysis.extension_numbers runs/arc/gpt-oss-120b --model gpt-oss-120b --out ...
 """
 
 from __future__ import annotations
@@ -44,10 +45,12 @@ def main(argv=None) -> int:
     ap.add_argument("run_dir")
     ap.add_argument("--out", required=True)
     ap.add_argument("--all-baselines", action="store_true", help="keep arms whose recording failed unperturbed")
+    ap.add_argument("--model", default=MODEL, help="model key in the rows (ARC runs: e.g. gpt-oss-120b)")
     args = ap.parse_args(argv)
+    model = args.model
     res = Path(args.run_dir) / "results"
     solved = not args.all_baselines
-    ext = [r for r in regime.load(str(res / "l1x.jsonl"), solved_baseline=solved) if r["model"] == MODEL]
+    ext = [r for r in regime.load(str(res / "l1x.jsonl"), solved_baseline=solved) if r["model"] == model]
     tasks = {r["task"] for r in ext}
     recs = {(r["task"], r["seed"]) for r in ext}
     # reference arms: same recordings, default detection (L1r reuses L1's identical arms, so no duplicates)
@@ -55,11 +58,11 @@ def main(argv=None) -> int:
     l1r = l1r if l1r.exists() else res / "l1r.jsonl"
     ref_files = ",".join(str(p) for p in (res / "l1.jsonl", l1r) if p.exists())
     ref = [r for r in regime.load(ref_files, solved_baseline=solved)
-           if r["model"] == MODEL and (r["task"], r["seed"]) in recs
+           if r["model"] == model and (r["task"], r["seed"]) in recs
            and (r["C6_trigger"], r["C7_precision"]) == ("checkpoint_tool", "field")]
 
     label = lambda r: f"{r['action']} {r['C6_trigger']}/{r['C7_precision']}"  # noqa: E731
-    out = [f"# L1 extension ({MODEL}; {'solved recordings only' if solved else 'all recordings'})", "",
+    out = [f"# L1 extension ({model}; {'solved recordings only' if solved else 'all recordings'})", "",
            f"extension arms: {len(ext)} on {len(tasks)} tasks, {len(recs)} recordings", ""]
     for code, cid, _tim, title in L1R_SITUATIONS:
         in_sit = lambda r, cid=cid: r["config_id"] == cid  # noqa: E731

@@ -59,11 +59,15 @@ def by_situation(rows: list[dict]) -> dict[str, list[dict]]:
     return out
 
 
+FRONTIER_LEVEL: float | None = 0.95  # --frontier point sets None (the ordinary, point-estimate frontier)
+
+
 def panel(ax, rows: list[dict]) -> None:
-    """Success vs total tokens per action: colour = action, filled = on the 95% Pareto frontier."""
+    """Success vs total tokens per action: colour = action, filled = on the Pareto frontier
+    (by default, not dominated in 95% of bootstrap resamples; with --frontier point, by the point estimates)."""
     succ = task_bootstrap(rows, lambda r: float(r["success"]))
     tok = task_bootstrap(rows, total_tokens)
-    keep = frontier_2d(succ, tok)
+    keep = frontier_2d(succ, tok, FRONTIER_LEVEL)
     for a in sorted(succ):
         s, s_lo, s_hi = ci(succ[a])
         t, t_lo, t_hi = (x / 1e3 for x in ci(tok[a]))
@@ -169,8 +173,11 @@ def main(argv=None) -> int:
     ap.add_argument("--all-baselines", action="store_true", help="keep arms whose recording failed unperturbed")
     ap.add_argument("--situations", choices=("l1", "l1r"), default="l1",
                     help="l1r adds E-H (policy rule, card reissue); give PATH as l1.jsonl,l1r.jsonl")
+    ap.add_argument("--frontier", choices=("bootstrap", "point"), default="bootstrap",
+                    help="hollow = dominated in 95%% of bootstrap resamples (midpoint report) or by the point estimates")
     args = ap.parse_args(argv)
-    global SITUATIONS
+    global SITUATIONS, FRONTIER_LEVEL
+    FRONTIER_LEVEL = None if args.frontier == "point" else 0.95
     if args.situations == "l1r":
         SITUATIONS = L1R_SITUATIONS
     out = Path(args.out)
