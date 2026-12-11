@@ -1,4 +1,4 @@
-"""Overnight local pilot (PLAN.md §9A): one command, resumable, fault tolerant.
+"""Overnight local pilot (docs/PLAN.md §9A): one command, resumable, fault tolerant.
 
 Run it through scripts/run_local_pilot.sh, which creates the harness venv, keeps
 the laptop awake and logs to a file. Stages, in order:
@@ -61,7 +61,7 @@ from envs.toy_airline.env import ToyAirlineEnv  # noqa: E402
 from envs.toy_airline.tasks import TASKS as TOY_TASKS  # noqa: E402
 from harness.actions import DetectionConfig  # noqa: E402
 from harness.agent import Agent  # noqa: E402
-from harness.llm import BadRequest, ContextOverflow, OpenAICompatClient, Progress, ServerUnavailable  # noqa: E402
+from harness.llm import APIHalted, BadRequest, ContextOverflow, OpenAICompatClient, Progress, ServerUnavailable  # noqa: E402
 from harness.manifest import write_manifest  # noqa: E402
 from harness.metrics import measure  # noqa: E402
 from harness.replay import Recording, branch, injection_step, record  # noqa: E402
@@ -158,6 +158,12 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 
 class Pilot:
+    # Subclasses (experiments/arc_run.py) override these to run on a hosted API instead of a local server.
+    stages: tuple[str, ...] = STAGES
+    critical: set[str] = CRITICAL
+    kind = "local-pilot"
+    rerun_done_stages = False  # True: re-enter finished stages so errored arms and recordings are retried
+
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.run_dir = Path(args.run_dir).resolve()
@@ -271,15 +277,20 @@ class Pilot:
 
     # ------------------------------------------------------------------ main loop
     def run(self) -> int:
-        write_manifest(self.run_dir, kind="local-pilot", args=vars(self.args), stages=list(STAGES))
+        write_manifest(self.run_dir, kind=self.kind, args=vars(self.args), stages=list(self.stages))
         # --only also sets the order, so the most valuable stage can go first when time is short
-        stages = self.args.only.split(",") if self.args.only else list(STAGES)
-        unknown = [s for s in stages if s not in STAGES]
+        stages = self.args.only.split(",") if self.args.only else list(self.stages)
+        unknown = [s for s in stages if s not in self.stages]
         if unknown:
             raise SystemExit(f"unknown stages in --only: {unknown}")
         for stage in stages:
-            if self.state["stages"].get(stage, {}).get("status") == "done" and stage != "summarize":
+            if (self.state["stages"].get(stage, {}).get("status") == "done" and stage != "summarize"
+                    and not self.rerun_done_stages):
                 self.log.info("stage %s already done; skipping", stage)
+                continue
+            if self.halted() and stage != "summarize":
+                self.state["stages"][stage] = {"status": "skipped_api_halted", "reason": self.halted()}
+                self.save()
                 continue
             if self.time_left() <= 0 and stage != "summarize":
                 self.state["stages"][stage] = {"status": "skipped_out_of_time"}
@@ -296,15 +307,22 @@ class Pilot:
                 self.log.error("stage %s failed: %s\n%s", stage, e, traceback.format_exc())
                 self.state["stages"][stage] = {"status": "failed", "error": f"{type(e).__name__}: {e}"[:2000]}
                 self.save()
-                if stage in CRITICAL:
+                if stage in self.critical:
                     self.log.error("critical stage failed; writing summary and stopping")
                     self.stop_server()
                     with contextlib.suppress(Exception):
                         self.stage_summarize()
-                    return 2
+                    return 3 if self.halted() else 2
             self.save()
         self.stop_server()
+        if self.halted():
+            self.log.error("requests were stopped by the circuit breaker: %s", self.halted())
+            return 3
         return 0
+
+    def halted(self) -> str | None:
+        """Reason all API requests were stopped (hosted-API runs only); None while requests may be sent."""
+        return None
 
     # ------------------------------------------------------------------ stages
     def stage_preflight(self) -> dict:
@@ -430,6 +448,10 @@ class Pilot:
         return OpenAICompatClient("agent", srv.base_url, temperature=temperature, max_tokens=max_tokens,
                                   timeout=timeout, retries=self.args.http_retries, enable_thinking=thinking,
                                   alive=alive, progress=self.progress)
+
+    def _user_client(self) -> OpenAICompatClient:
+        """The τ² user simulator: the agent's own model at temperature 0, thinking off."""
+        return self._client(0.0, False, 1024)
 
     def _agent(self, temperature: float, seed: int, user=None) -> Agent:
         """The agent under test. With thinking on, a turn that stays empty after the nudged retries gets one
@@ -662,7 +684,7 @@ class Pilot:
             reused = {f"{block}|" + k.split("|", 1)[1] for k in self.done_keys(reuse_block)
                       if k.startswith(f"{reuse_block}|{model_key}|")}
             done |= reused
-        user_client = self._client(0.0, False, 1024) if env_kind == "tau2" else None
+        user_client = self._user_client() if env_kind == "tau2" else None
         counts = {"ok": 0, "error": 0, "infeasible": 0, "skipped": len(done)}
 
         # Phase A: baselines (parallel), persisted for resume
@@ -770,7 +792,7 @@ class Pilot:
                     try:
                         row = f.result()
                         counts[{"ok": "ok", "infeasible_timing": "infeasible"}.get(row["status"], "error")] += 1
-                    except (StageFailed, OutOfTime):
+                    except (StageFailed, OutOfTime, APIHalted):
                         raise
                     except Exception as e:  # noqa: BLE001
                         row = {"key": job[0], "status": "error", "error": f"{type(e).__name__}: {e}",
@@ -834,7 +856,7 @@ class Pilot:
         """Resume from recorded checkpoints at temperature 0 and compare the next action."""
         spec = self.ensure_model(role)
         specs = self._block_specs("tau2", self.args.fidelity_tasks)
-        user_client = self._client(0.0, False, 1024)
+        user_client = self._user_client()
         matches = total = 0
         details = []
         for s in specs:
@@ -940,7 +962,9 @@ class Pilot:
             "replay_fidelity": {"value": mean(f["rate"] for f in fid if f.get("rate") is not None),
                                 "pass": bool(fid) and all((f.get("rate") or 0) >= 0.9 for f in fid),
                                 "rule": ">= 90% next-action match at temperature 0"},
-            "prefix_cache": {"value": prefix_pass, "pass": bool(prefix_pass) and all(prefix_pass),
+            # None (N/A): no probe ran, e.g. a hosted API with no cache-flush endpoint
+            "prefix_cache": {"value": prefix_pass, "pass": (bool(prefix_pass) and all(prefix_pass)) if prefix
+                             else None,
                              "rule": "identical greedy output with/without cache hit, no NaN"},
             "token_profiles": {"value": profile, "pass": "E2" in profile, "rule": "measured and fed to cost model"},
             "harness_integrity": {"value": {"arm_errors": errors, "arms": len(all_rows), "arms_with_repair_loops": loops,
@@ -953,16 +977,18 @@ class Pilot:
         (self.run_dir / "report.md").write_text(report)
         (self.run_dir / "gates.json").write_text(json.dumps(gates, indent=2, default=str))
         self.log.info("summary written to %s", self.run_dir / "report.md")
-        return {"gates_passed": sum(g["pass"] for g in gates.values()), "gates": len(gates)}
+        return {"gates_passed": sum(bool(g["pass"]) for g in gates.values()),
+                "gates": sum(g["pass"] is not None for g in gates.values())}
 
     def _report(self, gates: dict, cost_text: str, rows: dict) -> str:
         lines = ["# Local pilot report", "", f"Run directory: `{self.run_dir}`", "",
                  f"Runtime selection: `{self.state.get('selection')}`", f"Models: `{self.state.get('chosen')}`", "",
-                 "## Gates (PLAN.md §9A.4)", "", "| Gate | Pass | Value | Rule |", "|---|---|---|---|"]
+                 "## Gates (docs/PLAN.md §9A.4)", "", "| Gate | Pass | Value | Rule |", "|---|---|---|---|"]
         for name, g in gates.items():
             val = g["value"]
             val = f"{val:.3f}" if isinstance(val, float) else json.dumps(val, default=str)[:200]
-            lines.append(f"| {name} | {'PASS' if g['pass'] else 'FAIL'} | {val} | {g['rule']} |")
+            verdict = "N/A" if g["pass"] is None else "PASS" if g["pass"] else "FAIL"
+            lines.append(f"| {name} | {verdict} | {val} | {g['rule']} |")
         if self.watchdog_events:
             lines += ["", "## Watchdog restarts", ""] + [f"- {e}" for e in self.watchdog_events]
         lines += ["", "## Stages", ""]

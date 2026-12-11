@@ -11,6 +11,14 @@ inject faults so the retry, restart and resume paths can be tested:
   FAKE_DELAY          seconds to sleep per request
   FAKE_HANG_AFTER     after this many chat requests, hang one request forever (once, with
                       FAKE_HANG_MARKER), to test the orchestrator's hang watchdog
+  FAKE_API_KEY        require "Authorization: Bearer <key>" (HTTP 401 otherwise), like the ARC API
+  FAKE_429_RATE       fraction of requests answered with HTTP 429 (ARC's per-user concurrency limit)
+  FAKE_REJECT_FIELDS  comma-separated request fields answered with HTTP 400 (e.g. chat_template_kwargs)
+  FAKE_DOWN_MARKER    while this file exists, answer every request with HTTP 503 (an outage)
+  FAKE_REVOKE_MARKER  while this file exists, answer every request with HTTP 401 (key revoked mid-run)
+
+GET /stats (no auth, not counted) returns request counts by response code, so tests can check that a
+client never floods the API.
 """
 
 from __future__ import annotations
@@ -26,6 +34,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE = {"n": 0}
+COUNTS: dict[str, int] = {}
 LOCK = threading.Lock()
 
 
@@ -87,6 +96,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, obj: dict) -> None:
+        if self.path != "/stats":
+            with LOCK:
+                COUNTS["all"] = COUNTS.get("all", 0) + 1
+                COUNTS[str(code)] = COUNTS.get(str(code), 0) + 1
         data = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -94,7 +107,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _authorized(self) -> bool:
+        key = os.environ.get("FAKE_API_KEY")
+        if key and self.headers.get("Authorization") != f"Bearer {key}":
+            self._send(401, {"error": "invalid API key"})
+            return False
+        revoked = os.environ.get("FAKE_REVOKE_MARKER")
+        if revoked and os.path.exists(revoked):
+            self._send(401, {"error": "key revoked"})
+            return False
+        down = os.environ.get("FAKE_DOWN_MARKER")
+        if down and os.path.exists(down):
+            self._send(503, {"error": "down"})
+            return False
+        return True
+
     def do_GET(self):
+        if self.path == "/stats":
+            with LOCK:
+                return self._send(200, dict(COUNTS))
+        if not self._authorized():
+            return
         if self.path in ("/v1/models", "/health"):
             return self._send(200, {"data": [{"id": "agent"}]})
         self._send(404, {})
@@ -105,6 +138,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {})
         if self.path != "/v1/chat/completions":
             return self._send(404, {})
+        if not self._authorized():
+            return
+        bad = [f for f in os.environ.get("FAKE_REJECT_FIELDS", "").split(",") if f and f in body]
+        if bad:
+            return self._send(400, {"error": f"unsupported fields: {bad}"})
+        if random.random() < float(os.environ.get("FAKE_429_RATE", "0")):
+            return self._send(429, {"error": {"reason": "user_concurrent", "retry_after_s": 1}})
         with LOCK:
             STATE["n"] += 1
             n = STATE["n"]
