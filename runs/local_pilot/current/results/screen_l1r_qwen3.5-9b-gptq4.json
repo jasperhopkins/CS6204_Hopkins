@@ -1,0 +1,162 @@
+{
+  "tau2-7": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [
+      1,
+      2
+    ],
+    "kept": [
+      1,
+      2
+    ]
+  },
+  "tau2-14": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [
+      0,
+      2
+    ],
+    "kept": [
+      0,
+      2
+    ]
+  },
+  "tau2-17": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [
+      0,
+      1,
+      2
+    ],
+    "kept": [
+      0,
+      1
+    ]
+  },
+  "tau2-18": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [
+      0,
+      2
+    ],
+    "kept": [
+      0,
+      2
+    ]
+  },
+  "tau2-21": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [],
+    "kept": []
+  },
+  "tau2-22": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [
+      0,
+      1
+    ],
+    "kept": [
+      0,
+      1
+    ]
+  },
+  "tau2-23": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [
+      2
+    ],
+    "kept": [
+      2
+    ]
+  },
+  "tau2-29": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [],
+    "kept": []
+  },
+  "tau2-32": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [
+      2
+    ],
+    "kept": [
+      2
+    ]
+  },
+  "tau2-33": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [],
+    "kept": []
+  },
+  "tau2-39": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [
+      0
+    ],
+    "kept": [
+      0
+    ]
+  },
+  "tau2-42": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [],
+    "kept": []
+  },
+  "tau2-44": {
+    "recorded": [
+      0,
+      1,
+      2
+    ],
+    "solved": [],
+    "kept": []
+  }
+}
