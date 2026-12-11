@@ -28,3 +28,6 @@ report/*.aux
 report/*.bbl
 .arc_key
 .worktrees/
+# Copies of other authors' papers (not redistributable); fetch them from arXiv by the ids in references/README.md
+references/papers/
+references/text/

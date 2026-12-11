@@ -1,7 +1,8 @@
 # Reference Library
 
-Downloaded 2026-09-28. `papers/` holds the arXiv PDFs and `text/` holds `pdftotext -layout`
-versions, so you can `grep` them. File names are `<arXiv-id>_<short-name>`.
+Downloaded 2026-09-28. The PDFs (`papers/`) and their `pdftotext -layout` versions (`text/`) are kept only
+locally and are not in this repository, since the papers are not ours to redistribute. Every paper is on arXiv
+under the id in the table below (`https://arxiv.org/abs/<id>`).
 
 Legend for "Role":
 **B** = baseline to compare against, **R** = resource to reuse (code, data, traces, env),
