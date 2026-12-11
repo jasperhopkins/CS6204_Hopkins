@@ -1,6 +1,6 @@
-"""Cost model from PLAN.md §10 as code, so the budget can be re-estimated from pilot data.
+"""Cost model from docs/PLAN.md §10 as code, so the budget can be re-estimated from pilot data.
 
-Every number is an assumption from PLAN.md §10.1 unless overridden. After the
+Every number is an assumption from docs/PLAN.md §10.1 unless overridden. After the
 pilot, pass measured token profiles with ``--profile measured.json``, a file
 mapping env -> {"input": tokens_per_episode, "output": tokens_per_episode}
 (``analysis/summarize.py`` writes one from run logs).
@@ -8,7 +8,7 @@ mapping env -> {"input": tokens_per_episode, "output": tokens_per_episode}
 This script only does arithmetic; it calls no API.
 
 Usage:
-  python -m experiments.cost_model                       # PLAN.md defaults
+  python -m experiments.cost_model                       # docs/PLAN.md defaults
   python -m experiments.cost_model --gpu-price 1.6 --batch --core-actions
   python -m experiments.cost_model --profile runs/pilot/token_profile.json
 """
@@ -27,7 +27,7 @@ PRICES = {  # $/MTok: input, output, cache read, cache write (5-minute TTL = 1.2
 }
 PROFILE = {"E1": {"input": 300_000, "output": 9_600}, "E2": {"input": 96_000, "output": 3_200},
            "E3": {"input": 200_000, "output": 5_000}}
-EPISODES_PER_GPU_HOUR = {  # PLAN.md §10.1, after the 50% utilisation derate
+EPISODES_PER_GPU_HOUR = {  # docs/PLAN.md §10.1, after the 50% utilisation derate
     "9B": {"E1": 400, "E2": 1200}, "14B": {"E1": 275, "E2": 800}, "27B": {"E1": 170, "E2": 500, "E3": 300},
     "122B": {"E1": 100, "E2": 300},
 }

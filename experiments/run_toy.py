@@ -1,6 +1,6 @@
 """Dry-run the full behavioral pipeline on the toy airline environment with the mock LLM.
 
-This is the end-to-end rehearsal of PLAN.md §3.6 + §7 at zero cost:
+This is the end-to-end rehearsal of docs/PLAN.md §3.6 + §7 at zero cost:
 record a baseline per (task, seed, model), restore at the injection step for
 every design configuration, branch every repair action, measure the five axes,
 and write one JSONL row per arm.

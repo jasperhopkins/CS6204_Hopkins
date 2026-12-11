@@ -1,4 +1,4 @@
-"""Synthetic episodes with a planted regime structure (PLAN.md §11, phase P3).
+"""Synthetic episodes with a planted regime structure (docs/PLAN.md §11, phase P3).
 
 The preregistration should ship analysis code validated on data where the
 right answer is known. This generator plants a regime map:

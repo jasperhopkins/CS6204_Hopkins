@@ -1,4 +1,4 @@
-"""Regime-map analysis (PLAN.md §1 RQ1, §6 statistics; ASSESSMENT.md §5).
+"""Regime-map analysis (docs/PLAN.md §1 RQ1, §6 statistics; docs/ASSESSMENT.md §5).
 
 Input: episodes.jsonl rows (one per replayed arm) from any runner.
 

@@ -1,4 +1,4 @@
-"""Counterfactual prefix replay (PLAN.md §3.6).
+"""Counterfactual prefix replay (docs/PLAN.md §3.6).
 
 1. ``record``: run the agent once with no mutation and keep a full checkpoint
    (environment, proxy, context, usage) after every step.

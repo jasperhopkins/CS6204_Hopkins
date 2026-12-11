@@ -1,4 +1,4 @@
-"""Detection scheduling (C6) and the repair strategies R0–R8 (PLAN.md §5).
+"""Detection scheduling (C6) and the repair strategies R0–R8 (docs/PLAN.md §5).
 
 The Coordinator is the agent's hook object. At each trigger point it runs the
 proxy's single version comparison at the configured precision (C7). When that

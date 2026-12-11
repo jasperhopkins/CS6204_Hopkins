@@ -1,4 +1,4 @@
-"""Effect ledger and the authorization-risk axis (PLAN.md §6).
+"""Effect ledger and the authorization-risk axis (docs/PLAN.md §6).
 
 Every state-changing tool call is logged as an Effect. Compensation (refund,
 revert) marks an effect compensated when the environment can undo it.

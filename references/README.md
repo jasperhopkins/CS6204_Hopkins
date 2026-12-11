@@ -18,7 +18,7 @@ Legend for "Role":
 | 2608.22928 | Checkpoint/Fork/Restore/Merge exact checking | R, M | Safety checker for fork/restore edits (Lean-verified) | github.com/eunomia-bpf/agent-check-restore-safety |
 | 2603.15183 | Token Coherence (MESI for multi-agent LLMs) | **N** (framing) | Already adapts MESI invalidation to multi-agent artifact synchronization, so the "cache coherence" analogy by itself is **not** novel. It is a simulation paper about token savings and does not recover already-consumed reasoning. | github.com/hipvlady/agent-coherence |
 | 2609.00243 | Invalidation Contracts | N (framing) | Version stamps + cacheability hints for **cross-episode** memory | None found |
-| 2605.06527 | STALE | M, R, C | Implicit-staleness benchmark; the models tested mostly fail. **The proposal's citation of it is incorrect** (see ASSESSMENT.md §4). | github.com/icedreamc/STALE, HF `STALEproj/STALE` |
+| 2605.06527 | STALE | M, R, C | Implicit-staleness benchmark; the models tested mostly fail. **The proposal's citation of it is incorrect** (see docs/ASSESSMENT.md §4). | github.com/icedreamc/STALE, HF `STALEproj/STALE` |
 | 2608.25553 | Stale Constraints Unchecked | M | 16 models rarely re-verify inherited constraints (stale-consistent decisions in about 75% of episodes); supports pull-based Refresh being unreliable | None found |
 | 2606.00408 | Masking Stale Observations (regime map) | M, C | Capability-dependent inverted-U; a precedent for "regime map" as a deliverable; motivates the Replace-and-flag action | Framework and trajectories "released" per abstract; no URL in text |
 | 2604.20779 | SWE-chat (Baumann et al.) | **R** | About 6k real coding-agent sessions (Claude Code, Codex, Gemini CLI, Cursor, …) with per-event timestamps, tool inputs and tool results (≤10 KB), commits with human/agent attribution | HF `SALT-NLP/SWE-chat` (ODC-BY, **gated: accept terms while logged in**) |
@@ -35,7 +35,7 @@ Legend for "Role":
 | 2605.17076 | S-Bus | C | Observable-read isolation (write-conflict class) | github.com/sajjadanwar0/abus |
 | 2606.15376 | CoAgent | C | Concurrent multi-agent protocol optimization | — |
 | 2605.26252 | Is Agent Memory a Database? (GEM/MemState) | C | Memory-as-DB benchmark | github.com/CoDS-GCS/MemState |
-| 2411.19379 | Marconi | M | Prefix caching is harder for hybrid linear-attention models. Justifies the serving-model choice (PLAN.md §3.3). | github.com/ruipeterpan/marconi |
+| 2411.19379 | Marconi | M | Prefix caching is harder for hybrid linear-attention models. Justifies the serving-model choice (docs/PLAN.md §3.3). | github.com/ruipeterpan/marconi |
 | 2608.30310 | Tail-Replay | M | Same issue for Qwen3.5/3.6-style Gated-DeltaNet hybrids | — |
 
 ## Datasets and code to fetch before implementation (not downloaded: large, gated, or need licence acceptance)
@@ -48,7 +48,7 @@ Legend for "Role":
 - mini-SWE-agent (SWE-agent team), used as the coding-agent scaffold
 - Atomix, agent-coherence and agent-check-restore-safety (GitHub links above)
 
-## Non-paper practitioner evidence (web, cited in PLAN.md)
+## Non-paper practitioner evidence (web, cited in docs/PLAN.md)
 
 - Claude Code Edit-tool "File has been modified since read, either by the user or by a linter"
   (anthropics/claude-code issues #3513, #48390). This is file-level optimistic concurrency at the

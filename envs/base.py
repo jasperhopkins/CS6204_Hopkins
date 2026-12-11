@@ -1,11 +1,11 @@
-"""Environment interface the harness drives (PLAN.md §3.1, §3.5).
+"""Environment interface the harness drives (docs/PLAN.md §3.1, §3.5).
 
 An adapter (toy airline, τ²-bench, coding repo, ARE) exposes:
 - tools with a declared kind, reversibility and the resource keys a call may read
   (the latter is the *tool-declared* dependency source, C8);
 - ``call`` returning the tool output plus the resources it read;
 - ``peek`` to fetch a resource's current state without side effects (this is the
-  one comparison detection performs, PLAN.md §3.5);
+  one comparison detection performs, docs/PLAN.md §3.5);
 - ``snapshot`` / ``restore`` for counterfactual replay (§3.6);
 - ``compensate`` for Rewind/Fork undo of recorded effects.
 """

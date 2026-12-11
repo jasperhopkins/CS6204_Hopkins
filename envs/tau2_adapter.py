@@ -1,4 +1,4 @@
-"""τ²-bench airline adapter (E2; PLAN.md §3.1).
+"""τ²-bench airline adapter (E2; docs/PLAN.md §3.1).
 
 Wraps τ²'s airline domain (pinned commit, see scripts/setup_env.sh) behind
 envs.base.Environment:

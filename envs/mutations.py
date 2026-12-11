@@ -1,4 +1,4 @@
-"""Mutation operators and exact relevance labelling (PLAN.md §3.1, C1/C2).
+"""Mutation operators and exact relevance labelling (docs/PLAN.md §3.1, C1/C2).
 
 A Mutation changes one external source behind the agent's back. Applying it
 bumps the source's version and, for the push trigger, notifies the proxy.

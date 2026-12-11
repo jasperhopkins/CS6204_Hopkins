@@ -1,4 +1,4 @@
-"""The five outcome axes, measured per replayed arm (PLAN.md §6)."""
+"""The five outcome axes, measured per replayed arm (docs/PLAN.md §6)."""
 
 from __future__ import annotations
 

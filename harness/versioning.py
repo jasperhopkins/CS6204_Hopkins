@@ -1,4 +1,4 @@
-"""Resource versions and the version store (PLAN.md §3.5).
+"""Resource versions and the version store (docs/PLAN.md §3.5).
 
 Every read through the resource proxy produces a ResourceVersion. A version
 carries a resource-level fingerprint plus a field-level fingerprint for every
